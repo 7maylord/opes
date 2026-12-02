@@ -1,0 +1,352 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
+import {
+  DatabaseService,
+  TenantDatabase,
+} from '../../core/database/database.service';
+import { TenantContext } from '../../core/database/tenant-context';
+import { PaymentExecutionService } from './payment-execution.service';
+import { PaymentRunService } from './payment-run.service';
+
+const context: TenantContext = {
+  organizationId: '11111111-1111-4111-8111-111111111111',
+  userId: '22222222-2222-4222-8222-222222222222',
+  membershipId: '33333333-3333-4333-8333-333333333333',
+  role: 'OWNER',
+  agentId: '44444444-4444-4444-8444-444444444444',
+  requestId: 'request-1',
+};
+
+function serviceWithQuery(
+  query: TenantDatabase['query'],
+  executions: Partial<PaymentExecutionService> = {},
+): PaymentRunService {
+  const withTenant = jest.fn(
+    (_context: TenantContext, work: (database: TenantDatabase) => unknown) =>
+      work({ query }),
+  );
+  return new PaymentRunService(
+    { withTenant } as unknown as DatabaseService,
+    {
+      requestDecisionExecution: jest.fn(),
+      ...executions,
+    } as unknown as PaymentExecutionService,
+  );
+}
+
+function callArguments(query: jest.Mock, index: number): unknown[] {
+  const call = (query.mock.calls as unknown[][])[index];
+  return (call?.[1] as unknown[] | undefined) ?? [];
+}
+
+function callSql(query: jest.Mock, index: number): string {
+  const call = (query.mock.calls as unknown[][])[index];
+  return (call?.[0] as string | undefined) ?? '';
+}
+
+function runRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: '55555555-5555-4555-8555-555555555555',
+    status: 'DRAFT',
+    total_amount_atomic: '250',
+    asset_symbol: 'USDC',
+    route_environment: 'arc-testnet',
+    route_chain_id: 5042002,
+    required_approvals: 1,
+    approver_roles: ['OWNER', 'ADMIN', 'APPROVER'],
+    exclude_preparer: false,
+    approval_rule_id: null,
+    prepared_by_membership_id: context.membershipId,
+    submitted_at: null,
+    approved_at: null,
+    cancelled_at: null,
+    created_at: new Date('2026-12-02T10:00:00Z'),
+    updated_at: new Date('2026-12-02T10:00:00Z'),
+    ...overrides,
+  };
+}
+
+function itemRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: '66666666-6666-4666-8666-666666666666',
+    decision_id: '77777777-7777-4777-8777-777777777777',
+    amount_atomic: '250',
+    status: 'PENDING',
+    execution_id: null,
+    failure_reason: null,
+    created_at: new Date('2026-12-02T10:00:00Z'),
+    ...overrides,
+  };
+}
+
+function decisionRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: '77777777-7777-4777-8777-777777777777',
+    amount_atomic: '250',
+    derived_action: 'ESCALATE',
+    payment_mode: 'DIRECT',
+    route_environment: 'arc-testnet',
+    route_chain_id: 5042002,
+    route_asset_symbol: 'USDC',
+    expires_at: new Date(Date.now() + 86_400_000),
+    has_block: false,
+    has_execution: false,
+    has_active_run: false,
+    ...overrides,
+  };
+}
+
+describe('payment runs', () => {
+  it('creates a draft from eligible decisions and records the batch total', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [decisionRow()] })
+      .mockResolvedValueOnce({ rows: [runRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [runRow()] })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.create(context, {
+      decisionIds: ['77777777-7777-4777-8777-777777777777'],
+    });
+
+    expect(run).toMatchObject({
+      status: 'DRAFT',
+      totalAmountAtomic: '250',
+      items: [{ decisionId: '77777777-7777-4777-8777-777777777777' }],
+    });
+    expect(callArguments(query, 1)).toContain('250');
+  });
+
+  it('rejects blocked decisions before creating a run', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [decisionRow({ has_block: true })] });
+    const service = serviceWithQuery(query);
+
+    await expect(
+      service.create(context, {
+        decisionIds: ['77777777-7777-4777-8777-777777777777'],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects mixed routes because execution is route-scoped', async () => {
+    const query = jest.fn().mockResolvedValueOnce({
+      rows: [
+        decisionRow(),
+        decisionRow({
+          id: '88888888-8888-4888-8888-888888888888',
+          route_chain_id: 1,
+        }),
+      ],
+    });
+    const service = serviceWithQuery(query);
+
+    await expect(
+      service.create(context, {
+        decisionIds: [
+          '77777777-7777-4777-8777-777777777777',
+          '88888888-8888-4888-8888-888888888888',
+        ],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('submits against the most specific matching approval rule', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow()] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            required_approvals: 2,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: true,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [{ count: 2 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            required_approvals: 2,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: true,
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.submit(context, runRow().id);
+
+    expect(run.status).toBe('PENDING_APPROVAL');
+    expect(run.requiredApprovals).toBe(2);
+    expect(callArguments(query, 3)).toEqual([
+      context.organizationId,
+      runRow().id,
+      '99999999-9999-4999-8999-999999999999',
+      2,
+      ['OWNER', 'ADMIN'],
+      true,
+    ]);
+  });
+
+  it('blocks submission when the rule cannot be satisfied', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ count: 0 }] });
+    const service = serviceWithQuery(query);
+
+    await expect(service.submit(context, runRow().id)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
+  it('enforces preparer exclusion and configured approver roles', async () => {
+    const preparedBySelf = jest.fn().mockResolvedValueOnce({
+      rows: [runRow({ status: 'PENDING_APPROVAL', exclude_preparer: true })],
+    });
+    await expect(
+      serviceWithQuery(preparedBySelf).approve(context, runRow().id),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    const wrongRole = jest.fn().mockResolvedValueOnce({
+      rows: [
+        runRow({
+          status: 'PENDING_APPROVAL',
+          approver_roles: ['APPROVER'],
+        }),
+      ],
+    });
+    await expect(
+      serviceWithQuery(wrongRole).approve(context, runRow().id),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('stays pending until the required number of distinct approvals is reached', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [runRow({ status: 'PENDING_APPROVAL', required_approvals: 2 })],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ count: 1 }] })
+      .mockResolvedValueOnce({
+        rows: [runRow({ status: 'PENDING_APPROVAL', required_approvals: 2 })],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.approve(context, runRow().id);
+
+    expect(run.status).toBe('PENDING_APPROVAL');
+  });
+
+  it('materializes decision approvals when the run threshold is reached', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [runRow({ status: 'PENDING_APPROVAL' })],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ count: 1 }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            decision_id: '77777777-7777-4777-8777-777777777777',
+            decision_version: 1,
+            source_version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            amount_atomic: '250',
+            destination_address: '0x0000000000000000000000000000000000000002',
+            context_hash: 'b'.repeat(64),
+            policy_snapshot_hash: 'c'.repeat(64),
+            expires_at: new Date(Date.now() + 86_400_000),
+            has_block: false,
+            has_execution: false,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [runRow({ status: 'APPROVED', approved_at: new Date() })],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.approve(context, runRow().id);
+
+    expect(run.status).toBe('APPROVED');
+    expect(callSql(query, 4)).toContain(
+      'INSERT INTO opes.payment_decision_approvals',
+    );
+  });
+
+  it('queues approved decisions and marks the run queued', async () => {
+    const requestDecisionExecution = jest
+      .fn()
+      .mockResolvedValue({ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' });
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow({ status: 'APPROVED' })] })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [runRow({ status: 'QUEUED' })] })
+      .mockResolvedValueOnce({ rows: [itemRow({ status: 'QUEUED' })] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query, { requestDecisionExecution });
+
+    const run = await service.execute(context, runRow().id);
+
+    expect(run.status).toBe('QUEUED');
+    expect(requestDecisionExecution).toHaveBeenCalledWith(
+      context,
+      itemRow().decision_id,
+    );
+  });
+
+  it('records a partial run when one item fails and leaves it retryable', async () => {
+    const requestDecisionExecution = jest
+      .fn()
+      .mockRejectedValue(new Error('treasury unavailable'));
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow({ status: 'APPROVED' })] })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [runRow({ status: 'PARTIAL' })] })
+      .mockResolvedValueOnce({
+        rows: [
+          itemRow({ status: 'FAILED', failure_reason: 'treasury unavailable' }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query, { requestDecisionExecution });
+
+    const run = await service.execute(context, runRow().id);
+
+    expect(run.status).toBe('PARTIAL');
+    expect(run.items[0]?.failureReason).toBe('treasury unavailable');
+  });
+});
