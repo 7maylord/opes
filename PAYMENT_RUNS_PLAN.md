@@ -1,6 +1,6 @@
 # Payment runs and approval matrix
 
-Status: first slice implemented
+Status: first slice and run hash implemented
 
 ## Problem
 
@@ -16,6 +16,9 @@ approvers, preparer exclusion, or a run-level approval snapshot.
 ## First slice
 
 - Persist a payment run with its selected payment decisions.
+- Snapshot each selected decision's destination, hashes, expiry, and version on
+  the run item.
+- Compute and persist an immutable run-level approval hash at submission.
 - Persist amount-banded approval rules per organization.
 - Submit a run against the highest matching approval rule.
 - Require distinct, role-eligible approvals before the run becomes executable.
@@ -38,10 +41,10 @@ DRAFT/PENDING_APPROVAL -> CANCELLED
 
 - `payment_approval_rules`: amount band, required approvals, allowed roles,
   preparer exclusion.
-- `payment_runs`: run status, total, route snapshot, resolved approval policy,
-  preparer, and timestamps.
-- `payment_run_items`: decision, amount, queue status, execution id, failure
-  reason.
+- `payment_runs`: run status, run hash, total, route snapshot, resolved approval
+  policy, preparer, and timestamps.
+- `payment_run_items`: decision and destination snapshots, amount, queue status,
+  execution id, failure reason.
 - `payment_run_approvals`: one row per distinct approver and role.
 
 ## Authorization
@@ -72,7 +75,7 @@ still owned by the existing worker and reconciliation paths.
 ## Verification
 
 - Unit tests for decision validation, rule matching, preparer/role enforcement,
-  approval threshold transition, decision-approval materialization, execution,
-  and partial failure.
+  approval threshold transition, decision-approval materialization, run-hash
+  determinism, execution, and partial failure.
 - Backend lint, build, and unit tests.
 - Database migration applied against the local test database.

@@ -1,8 +1,9 @@
 # Payment runs and approval matrix
 
 Priority: P0
-Status: first backend slice implemented; full scope specified below
-Related: `PAYMENT_RUNS_PLAN.md`, `backend/migrations/0048_payment_runs.sql`
+Status: first backend slice and run-hash slice implemented; full scope specified below
+Related: `PAYMENT_RUNS_PLAN.md`, `backend/migrations/0048_payment_runs.sql`,
+`backend/migrations/0050_payment_run_hash.sql`
 
 ## Problem
 
@@ -54,8 +55,24 @@ The matrix must support:
 
 The implemented first slice supports amount bands, role eligibility, parallel
 distinct approvals, optional preparer exclusion, and run-level decision approval
-materialization. Vendor risk, entity, department, sequential stages, delegates,
-and run hashes remain to be built.
+materialization. The run-hash slice adds immutable decision snapshots and a
+run-level approval hash. Vendor risk, entity, department, sequential stages, and
+delegates remain to be built.
+
+## Run hash
+
+Each run item snapshots the selected decision's version, source version,
+amount, destination, context hash, policy snapshot hash, and expiry at run
+creation. Submission resolves the approval rule and computes a deterministic
+`0x`-prefixed SHA-256 hash over:
+
+- the organization, run, total, asset, and route;
+- the preparer and resolved approval policy;
+- every item snapshot, ordered by decision id.
+
+The hash is stored on the run and exposed as `runHash`. Approval is refused when
+the hash is missing. The hash is therefore immutable evidence of the batch and
+destinations that were approved, independent of later reads of the decision.
 
 ## Batch preview
 
