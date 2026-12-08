@@ -188,6 +188,25 @@ describe('Vendor portal (e2e)', () => {
       'VERIFIED_ACTIVE',
       'PENDING_REVIEW',
     ]);
+    const changes = await database.withOrganizationScope(
+      organizationId,
+      (sql) =>
+        sql.query<{
+          status: string;
+          requested_by_vendor_portal_access_id: string;
+        }>(
+          `SELECT status,requested_by_vendor_portal_access_id
+             FROM opes.vendor_payout_change_requests
+            WHERE organization_id=$1 AND vendor_id=$2`,
+          [organizationId, vendorId],
+        ),
+    );
+    expect(changes.rows).toEqual([
+      {
+        status: 'PENDING_VERIFICATION',
+        requested_by_vendor_portal_access_id: accessBody.id,
+      },
+    ]);
 
     await request(server)
       .delete(
@@ -238,6 +257,8 @@ describe('Vendor portal (e2e)', () => {
     await database.withOrganizationScope(organizationId, async (sql) => {
       for (const table of [
         'vendor_portal_submissions',
+        'vendor_payout_change_approvals',
+        'vendor_payout_change_requests',
         'vendor_portal_accesses',
         'vendor_payout_addresses',
         'audit_events',

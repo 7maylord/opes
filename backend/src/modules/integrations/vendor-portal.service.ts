@@ -15,6 +15,7 @@ import {
   InitiateDocumentUploadRequest,
   InitiateDocumentUploadResponse,
 } from '../evidence/document-storage.service';
+import { recordPayoutChangeRequest } from '../evidence/payout-change.service';
 import { TenantContext } from '../../core/database/tenant-context';
 
 interface AccessRow {
@@ -345,6 +346,15 @@ export class VendorPortalService {
           `UPDATE opes.vendors SET status='ADDRESS_REVIEW',version=version+1,updated_at=now() WHERE organization_id=$1 AND id=$2`,
           [access.organization_id, access.vendor_id],
         );
+        await recordPayoutChangeRequest(database, {
+          organizationId: access.organization_id,
+          vendorId: access.vendor_id,
+          previousAddressId: active.id,
+          newAddressId: inserted.rows[0].id,
+          requestedByMembershipId: null,
+          requestedByVendorPortalAccessId: access.id,
+          reason: 'Payout address change requested from vendor portal',
+        });
         return inserted.rows[0];
       },
     );

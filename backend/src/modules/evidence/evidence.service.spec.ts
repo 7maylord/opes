@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import {
   DatabaseService,
   TenantDatabase,
@@ -358,5 +358,36 @@ describe('EvidenceService', () => {
     });
     expect(queries[3]?.text).toContain("status = 'ADDRESS_REVIEW'");
     expect(queries[4]?.text).toContain('INSERT INTO opes.audit_events');
+    expect(queries[5]?.text).toContain(
+      'INSERT INTO opes.vendor_payout_change_requests',
+    );
+  });
+
+  it('does not let the direct verification path bypass replacement dual control', async () => {
+    const query = jest.fn().mockResolvedValueOnce({
+      rows: [
+        {
+          id: '88888888-8888-4888-8888-888888888888',
+          vendor_id: '55555555-5555-5555-5555-555555555555',
+          environment: 'arc-testnet',
+          chain_id: 5042002,
+          asset_symbol: 'USDC',
+          asset_address: '0x0000000000000000000000000000000000000001',
+          payout_address: '0x0000000000000000000000000000000000000002',
+          status: 'PENDING_REVIEW',
+          version: 2,
+          replaces_address_id: 'address-1',
+        },
+      ],
+    });
+    const { service } = serviceWithQuery(query);
+
+    await expect(
+      service.verifyVendorAddress(
+        context,
+        '88888888-8888-4888-8888-888888888888',
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });

@@ -123,6 +123,7 @@ function tagForPath(path: string): string {
       !path.includes('/agent') &&
       !path.includes('/vendors') &&
       !path.includes('/vendor-') &&
+      !path.includes('/payout-change') &&
       !path.includes('/evidence') &&
       !path.includes('/procurement') &&
       !path.includes('/invoice') &&
@@ -141,6 +142,7 @@ function tagForPath(path: string): string {
   if (
     path.includes('/vendors') ||
     path.includes('/vendor-addresses') ||
+    path.includes('/payout-change') ||
     path.includes('/evidence') ||
     path.includes('/procurement')
   )

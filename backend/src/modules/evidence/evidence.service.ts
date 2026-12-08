@@ -12,6 +12,7 @@ import {
 } from '../../core/database/database.service';
 import { MAX_DOCUMENT_BYTES } from '../../infrastructure/storage/document-content';
 import { TenantContext } from '../../core/database/tenant-context';
+import { recordPayoutChangeRequest } from './payout-change.service';
 
 const ALLOWED_CONTENT_TYPES = new Set([
   'application/pdf',
@@ -304,6 +305,7 @@ export class EvidenceService {
           context.membershipId,
         ],
       );
+      const created = requireRow(inserted.rows[0], 'vendor address');
 
       if (prior !== undefined) {
         await database.query(
@@ -327,9 +329,18 @@ export class EvidenceService {
             previousAddressId: prior.id,
           },
         );
+        await recordPayoutChangeRequest(database, {
+          organizationId: context.organizationId,
+          vendorId: vendor,
+          previousAddressId: prior.id,
+          newAddressId: created.id,
+          requestedByMembershipId: context.membershipId,
+          requestedByVendorPortalAccessId: null,
+          reason: 'Replacement payout address requested by organization member',
+        });
       }
 
-      return mapVendorAddress(requireRow(inserted.rows[0], 'vendor address'));
+      return mapVendorAddress(created);
     });
   }
 
@@ -364,6 +375,11 @@ export class EvidenceService {
       const pending = requireRow(current.rows[0], 'vendor address');
       if (pending.status !== 'PENDING_REVIEW') {
         throw new ConflictException('Vendor address is not pending review');
+      }
+      if (pending.replaces_address_id !== null) {
+        throw new ConflictException(
+          'Replacement payout addresses require dual-control approval',
+        );
       }
 
       await database.query(
