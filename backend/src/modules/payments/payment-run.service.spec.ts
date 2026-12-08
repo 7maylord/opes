@@ -9,7 +9,10 @@ import {
 } from '../../core/database/database.service';
 import { TenantContext } from '../../core/database/tenant-context';
 import { PaymentExecutionService } from './payment-execution.service';
-import { PaymentRunService } from './payment-run.service';
+import {
+  computePaymentRunHash,
+  PaymentRunService,
+} from './payment-run.service';
 
 const context: TenantContext = {
   organizationId: '11111111-1111-4111-8111-111111111111',
@@ -51,6 +54,7 @@ function runRow(overrides: Record<string, unknown> = {}) {
   return {
     id: '55555555-5555-4555-8555-555555555555',
     status: 'DRAFT',
+    run_hash: `0x${'a'.repeat(64)}`,
     total_amount_atomic: '250',
     asset_symbol: 'USDC',
     route_environment: 'arc-testnet',
@@ -85,7 +89,12 @@ function itemRow(overrides: Record<string, unknown> = {}) {
 function decisionRow(overrides: Record<string, unknown> = {}) {
   return {
     id: '77777777-7777-4777-8777-777777777777',
+    decision_version: 1,
+    source_version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
     amount_atomic: '250',
+    destination_address: '0x0000000000000000000000000000000000000002',
+    context_hash: 'b'.repeat(64),
+    policy_snapshot_hash: 'c'.repeat(64),
     derived_action: 'ESCALATE',
     payment_mode: 'DIRECT',
     route_environment: 'arc-testnet',
@@ -174,6 +183,20 @@ describe('payment runs', () => {
         ],
       })
       .mockResolvedValueOnce({ rows: [{ count: 2 }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            decision_id: '77777777-7777-4777-8777-777777777777',
+            decision_version: 1,
+            source_version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            amount_atomic: '250',
+            destination_address: '0x0000000000000000000000000000000000000002',
+            context_hash: 'b'.repeat(64),
+            policy_snapshot_hash: 'c'.repeat(64),
+            decision_expires_at: new Date('2026-12-10T10:00:00Z'),
+          },
+        ],
+      })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({
         rows: [
@@ -182,6 +205,7 @@ describe('payment runs', () => {
             required_approvals: 2,
             approver_roles: ['OWNER', 'ADMIN'],
             exclude_preparer: true,
+            run_hash: `0x${'e'.repeat(64)}`,
           }),
         ],
       })
@@ -193,7 +217,9 @@ describe('payment runs', () => {
 
     expect(run.status).toBe('PENDING_APPROVAL');
     expect(run.requiredApprovals).toBe(2);
-    expect(callArguments(query, 3)).toEqual([
+    expect(run.runHash).toBe(`0x${'e'.repeat(64)}`);
+    const update = callArguments(query, 4);
+    expect(update.slice(0, 6)).toEqual([
       context.organizationId,
       runRow().id,
       '99999999-9999-4999-8999-999999999999',
@@ -201,6 +227,34 @@ describe('payment runs', () => {
       ['OWNER', 'ADMIN'],
       true,
     ]);
+    expect(update[6]).toMatch(/^0x[0-9a-f]{64}$/);
+  });
+
+  it('rejects submission when item snapshots disagree with the run total', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ count: 1 }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            decision_id: '77777777-7777-4777-8777-777777777777',
+            decision_version: 1,
+            source_version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            amount_atomic: '249',
+            destination_address: '0x0000000000000000000000000000000000000002',
+            context_hash: 'b'.repeat(64),
+            policy_snapshot_hash: 'c'.repeat(64),
+            decision_expires_at: new Date('2026-12-10T10:00:00Z'),
+          },
+        ],
+      });
+    const service = serviceWithQuery(query);
+
+    await expect(service.submit(context, runRow().id)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
   });
 
   it('blocks submission when the rule cannot be satisfied', async () => {
@@ -215,6 +269,63 @@ describe('payment runs', () => {
       ConflictException,
     );
     expect(query).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects approval when the run has no approval hash', async () => {
+    const query = jest.fn().mockResolvedValueOnce({
+      rows: [runRow({ status: 'PENDING_APPROVAL', run_hash: null })],
+    });
+
+    await expect(
+      serviceWithQuery(query).approve(context, runRow().id),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('hashes item snapshots deterministically and changes with the destination', () => {
+    const item = {
+      decisionId: '77777777-7777-4777-8777-777777777777',
+      decisionVersion: 1,
+      sourceVersionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      amountAtomic: '250',
+      destinationAddress: '0x0000000000000000000000000000000000000002',
+      contextHash: 'b'.repeat(64),
+      policySnapshotHash: 'c'.repeat(64),
+      expiresAt: '2026-12-10T10:00:00.000Z',
+    };
+    const base = {
+      organizationId: context.organizationId,
+      runId: runRow().id,
+      totalAmountAtomic: '250',
+      assetSymbol: 'USDC',
+      routeEnvironment: 'arc-testnet',
+      routeChainId: 5042002,
+      preparedByMembershipId: context.membershipId,
+      approvalRuleId: null,
+      requiredApprovals: 1,
+      approverRoles: ['OWNER', 'ADMIN'],
+      excludePreparer: false,
+      items: [item],
+    };
+
+    const first = computePaymentRunHash(base);
+    const reordered = computePaymentRunHash({
+      ...base,
+      approverRoles: ['ADMIN', 'OWNER'],
+      items: [item],
+    });
+    const changed = computePaymentRunHash({
+      ...base,
+      items: [
+        {
+          ...item,
+          destinationAddress: '0x0000000000000000000000000000000000000003',
+        },
+      ],
+    });
+
+    expect(first).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(reordered).toBe(first);
+    expect(changed).not.toBe(first);
   });
 
   it('enforces preparer exclusion and configured approver roles', async () => {

@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import {
   DatabaseService,
   TenantDatabase,
@@ -17,7 +18,12 @@ type ApprovalRole = (typeof approvalRoles)[number];
 
 interface DecisionRow {
   id: string;
+  decision_version: number;
+  source_version_id: string;
   amount_atomic: string;
+  destination_address: string;
+  context_hash: string;
+  policy_snapshot_hash: string;
   derived_action: string;
   payment_mode: string;
   route_environment: string;
@@ -39,6 +45,7 @@ interface RuleRow {
 interface RunRow {
   id: string;
   status: string;
+  run_hash: string | null;
   total_amount_atomic: string;
   asset_symbol: string;
   route_environment: string;
@@ -90,6 +97,43 @@ interface DecisionApprovalSourceRow {
   has_execution: boolean;
 }
 
+interface RunHashItemRow {
+  decision_id: string;
+  decision_version: number;
+  source_version_id: string;
+  amount_atomic: string;
+  destination_address: string;
+  context_hash: string;
+  policy_snapshot_hash: string;
+  decision_expires_at: Date;
+}
+
+export interface PaymentRunHashItem {
+  decisionId: string;
+  decisionVersion: number;
+  sourceVersionId: string;
+  amountAtomic: string;
+  destinationAddress: string;
+  contextHash: string;
+  policySnapshotHash: string;
+  expiresAt: string;
+}
+
+export interface PaymentRunHashInput {
+  organizationId: string;
+  runId: string;
+  totalAmountAtomic: string;
+  assetSymbol: string;
+  routeEnvironment: string;
+  routeChainId: number;
+  preparedByMembershipId: string;
+  approvalRuleId: string | null;
+  requiredApprovals: number;
+  approverRoles: string[];
+  excludePreparer: boolean;
+  items: PaymentRunHashItem[];
+}
+
 export interface CreatePaymentRunRequest {
   decisionIds: string[];
 }
@@ -114,6 +158,7 @@ export interface PaymentRunApprovalResponse {
 export interface PaymentRunResponse {
   id: string;
   status: string;
+  runHash: string | null;
   totalAmountAtomic: string;
   assetSymbol: string;
   routeEnvironment: string;
@@ -135,6 +180,7 @@ export interface PaymentRunResponse {
 export interface PaymentRunSummary {
   id: string;
   status: string;
+  runHash: string | null;
   totalAmountAtomic: string;
   assetSymbol: string;
   routeEnvironment: string;
@@ -163,7 +209,11 @@ export class PaymentRunService {
     return this.database.withTenant(context, async (database) => {
       const decisions = await database.query<DecisionRow>(
         `
-          SELECT decision.id, decision.amount_atomic::text AS amount_atomic,
+          SELECT decision.id, decision.decision_version,
+            decision.source_version_id,
+            decision.amount_atomic::text AS amount_atomic,
+            decision.destination_address, decision.context_hash,
+            decision.policy_snapshot_hash,
             decision.derived_action, decision.payment_mode,
             decision.route_environment, decision.route_chain_id,
             decision.route_asset_symbol, decision.expires_at,
@@ -266,7 +316,8 @@ export class PaymentRunService {
             route_environment,route_chain_id,prepared_by_membership_id
           )
           VALUES($1,$2,$3,$4,$5,$6)
-          RETURNING id,status,total_amount_atomic::text AS total_amount_atomic,
+          RETURNING id,status,run_hash,
+            total_amount_atomic::text AS total_amount_atomic,
             asset_symbol,route_environment,route_chain_id,required_approvals,
             approver_roles,exclude_preparer,approval_rule_id,
             prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
@@ -288,15 +339,34 @@ export class PaymentRunService {
 
       await database.query(
         `
-          INSERT INTO opes.payment_run_items(organization_id,run_id,decision_id,amount_atomic)
-          SELECT $1,$2,item.decision_id,item.amount_atomic
-          FROM unnest($3::uuid[],$4::bigint[]) AS item(decision_id,amount_atomic)
+          INSERT INTO opes.payment_run_items(
+            organization_id,run_id,decision_id,amount_atomic,decision_version,
+            source_version_id,destination_address,context_hash,
+            policy_snapshot_hash,decision_expires_at
+          )
+          SELECT $1,$2,item.decision_id,item.amount_atomic,item.decision_version,
+            item.source_version_id,item.destination_address,item.context_hash,
+            item.policy_snapshot_hash,item.decision_expires_at
+          FROM unnest(
+            $3::uuid[],$4::bigint[],$5::integer[],$6::uuid[],$7::text[],
+            $8::text[],$9::text[],$10::timestamptz[]
+          ) AS item(
+            decision_id,amount_atomic,decision_version,source_version_id,
+            destination_address,context_hash,policy_snapshot_hash,
+            decision_expires_at
+          )
         `,
         [
           context.organizationId,
           run.id,
           decisions.rows.map((decision) => decision.id),
           decisions.rows.map((decision) => decision.amount_atomic),
+          decisions.rows.map((decision) => decision.decision_version),
+          decisions.rows.map((decision) => decision.source_version_id),
+          decisions.rows.map((decision) => decision.destination_address),
+          decisions.rows.map((decision) => decision.context_hash),
+          decisions.rows.map((decision) => decision.policy_snapshot_hash),
+          decisions.rows.map((decision) => decision.expires_at.toISOString()),
         ],
       );
 
@@ -308,7 +378,8 @@ export class PaymentRunService {
     return this.database.withTenant(context, async (database) => {
       const result = await database.query<RunSummaryRow>(
         `
-          SELECT run.id,run.status,run.total_amount_atomic::text AS total_amount_atomic,
+          SELECT run.id,run.status,run.run_hash,
+            run.total_amount_atomic::text AS total_amount_atomic,
             run.asset_symbol,run.route_environment,run.route_chain_id,
             run.required_approvals,run.approver_roles,run.exclude_preparer,
             run.approval_rule_id,run.prepared_by_membership_id,
@@ -328,6 +399,7 @@ export class PaymentRunService {
       return result.rows.map((row) => ({
         id: row.id,
         status: row.status,
+        runHash: row.run_hash,
         totalAmountAtomic: row.total_amount_atomic,
         assetSymbol: row.asset_symbol,
         routeEnvironment: row.route_environment,
@@ -392,12 +464,59 @@ export class PaymentRunService {
         );
       }
 
+      const itemSnapshots = await database.query<RunHashItemRow>(
+        `
+          SELECT decision_id,decision_version,source_version_id,
+            amount_atomic::text AS amount_atomic,destination_address,context_hash,
+            policy_snapshot_hash,decision_expires_at
+          FROM opes.payment_run_items
+          WHERE organization_id=$1 AND run_id=$2
+          ORDER BY decision_id ASC
+        `,
+        [context.organizationId, id],
+      );
+      if (itemSnapshots.rows.length === 0) {
+        throw new ConflictException('Payment run has no items to approve');
+      }
+      const snapshotTotal = itemSnapshots.rows.reduce(
+        (sum, item) => sum + BigInt(item.amount_atomic),
+        0n,
+      );
+      if (snapshotTotal.toString() !== run.total_amount_atomic) {
+        throw new ConflictException(
+          'Payment run total does not match its item snapshots',
+        );
+      }
+      const runHash = computePaymentRunHash({
+        organizationId: context.organizationId,
+        runId: run.id,
+        totalAmountAtomic: run.total_amount_atomic,
+        assetSymbol: run.asset_symbol,
+        routeEnvironment: run.route_environment,
+        routeChainId: run.route_chain_id,
+        preparedByMembershipId: run.prepared_by_membership_id,
+        approvalRuleId: rule?.id ?? null,
+        requiredApprovals,
+        approverRoles: roles,
+        excludePreparer,
+        items: itemSnapshots.rows.map((item) => ({
+          decisionId: item.decision_id,
+          decisionVersion: item.decision_version,
+          sourceVersionId: item.source_version_id,
+          amountAtomic: item.amount_atomic,
+          destinationAddress: item.destination_address,
+          contextHash: item.context_hash,
+          policySnapshotHash: item.policy_snapshot_hash,
+          expiresAt: item.decision_expires_at.toISOString(),
+        })),
+      });
+
       await database.query(
         `
           UPDATE opes.payment_runs
              SET status='PENDING_APPROVAL',approval_rule_id=$3,
                  required_approvals=$4,approver_roles=$5,exclude_preparer=$6,
-                 submitted_at=now(),updated_at=now()
+                 run_hash=$7,submitted_at=now(),updated_at=now()
            WHERE organization_id=$1 AND id=$2
         `,
         [
@@ -407,6 +526,7 @@ export class PaymentRunService {
           requiredApprovals,
           roles,
           excludePreparer,
+          runHash,
         ],
       );
       return readRunDetail(database, context.organizationId, id);
@@ -430,6 +550,9 @@ export class PaymentRunService {
         throw new ConflictException(
           'Only submitted payment runs can be approved',
         );
+      }
+      if (run.run_hash === null) {
+        throw new ConflictException('Payment run has no approval hash');
       }
       if (
         run.exclude_preparer &&
@@ -613,7 +736,8 @@ async function lockRun(
 ): Promise<RunRow> {
   const result = await database.query<RunRow>(
     `
-      SELECT id,status,total_amount_atomic::text AS total_amount_atomic,
+      SELECT id,status,run_hash,
+        total_amount_atomic::text AS total_amount_atomic,
         asset_symbol,route_environment,route_chain_id,required_approvals,
         approver_roles,exclude_preparer,approval_rule_id,
         prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
@@ -723,7 +847,8 @@ async function readRunDetail(
 ): Promise<PaymentRunResponse> {
   const runResult = await database.query<RunRow>(
     `
-      SELECT id,status,total_amount_atomic::text AS total_amount_atomic,
+      SELECT id,status,run_hash,
+        total_amount_atomic::text AS total_amount_atomic,
         asset_symbol,route_environment,route_chain_id,required_approvals,
         approver_roles,exclude_preparer,approval_rule_id,
         prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
@@ -757,6 +882,7 @@ async function readRunDetail(
   return {
     id: run.id,
     status: run.status,
+    runHash: run.run_hash,
     totalAmountAtomic: run.total_amount_atomic,
     assetSymbol: run.asset_symbol,
     routeEnvironment: run.route_environment,
@@ -787,6 +913,47 @@ async function readRunDetail(
       approvedAt: approval.approved_at.toISOString(),
     })),
   };
+}
+
+export function computePaymentRunHash(input: PaymentRunHashInput): string {
+  const payload = {
+    version: 1,
+    organizationId: input.organizationId,
+    runId: input.runId,
+    totalAmountAtomic: input.totalAmountAtomic,
+    assetSymbol: input.assetSymbol,
+    routeEnvironment: input.routeEnvironment,
+    routeChainId: input.routeChainId,
+    preparedByMembershipId: input.preparedByMembershipId,
+    approvalRuleId: input.approvalRuleId,
+    requiredApprovals: input.requiredApprovals,
+    approverRoles: [...input.approverRoles].sort(),
+    excludePreparer: input.excludePreparer,
+    items: input.items
+      .map((item) => ({
+        ...item,
+        destinationAddress: item.destinationAddress.toLowerCase(),
+      }))
+      .sort((left, right) => left.decisionId.localeCompare(right.decisionId)),
+  };
+  return `0x${createHash('sha256')
+    .update(stableStringify(payload))
+    .digest('hex')}`;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>).sort(
+    ([left], [right]) => left.localeCompare(right),
+  );
+  return `{${entries
+    .map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`)
+    .join(',')}}`;
 }
 
 function normalizeDecisionIds(value: unknown): string[] {
