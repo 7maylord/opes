@@ -9,7 +9,7 @@ or more agent autonomy.
 | Priority | Feature | Spec | Status |
 | --- | --- | --- | --- |
 | P0 | Payment runs and configurable approval matrix | [payment-runs.md](payment-runs.md) | First backend slice implemented |
-| P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | Specified |
+| P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | First backend slice implemented |
 | P1 | Fiat payout and off-ramp | [fiat-payout-off-ramp.md](fiat-payout-off-ramp.md) | Specified |
 | P1 | QuickBooks Online and Xero integration | [quickbooks-xero.md](quickbooks-xero.md) | Specified |
 | P2 | Invoice currency, partials, offsets, and terms | [invoice-economics.md](invoice-economics.md) | Specified |
@@ -45,3 +45,12 @@ decision-approval materialization, partial execution, retry, and tenant APIs.
 The full scope, including run hashes, vendor/entity/department rules, sequential
 stages, delegates, remittance, and audit export, remains in
 [payment-runs.md](payment-runs.md).
+
+The current payout-change slice includes replacement-address change requests,
+out-of-band verification, two distinct approver records with requester
+exclusion, a fixed 48-hour cooling-off, activation and rejection, payment
+blocking through the existing `PENDING_REVIEW` address state, approval-inbox
+visibility, and audit events. The full scope, including configurable risk tiers,
+exception approval, masked vendor-portal history, and fiat bank-account
+changes, remains in
+[payout-change-dual-control.md](payout-change-dual-control.md).

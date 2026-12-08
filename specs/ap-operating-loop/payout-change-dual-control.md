@@ -1,7 +1,7 @@
 # Payout-change dual control
 
 Priority: P0
-Status: specified; not implemented
+Status: first backend slice implemented
 Related: `vendor_payout_addresses`, vendor portal, approval inbox, payment preflight
 
 ## Problem
@@ -80,6 +80,31 @@ request owns the control workflow around activation.
 - The vendor portal exposes status and history without leaking the full
   destination.
 - Old destination versions and in-flight decisions remain auditable.
+
+## Implemented slice
+
+The first backend slice adds a `vendor_payout_change_requests` aggregate and
+distinct-approval records. A replacement address created by an organization
+member or through the vendor portal now opens a change request instead of using
+the single-user verification path.
+
+- Out-of-band verification requires a callback plus either a known-contact
+  confirmation or a signed vendor confirmation.
+- Two distinct `OWNER`, `ADMIN`, or `APPROVER` memberships must approve; the
+  requester is excluded.
+- Final approval starts a 48-hour cooling-off period. The new address remains
+  `PENDING_REVIEW`, so invoices and payment decisions cannot bind to it.
+- Activation after cooling-off supersedes the prior active address, activates
+  the new address, and records audit events.
+- Rejection closes the request, rejects the new address, and restores the
+  vendor's status from its remaining active addresses.
+- The approval inbox exposes pending and cooling-off payout changes.
+- Tenant APIs live under
+  `/organizations/:organizationId/payout-change-requests`.
+
+Still open: request cancellation, configurable cooling-off duration and risk
+tiers, exception approval, masked vendor-portal history, fiat bank-account
+changes, and a dedicated finance queue for cooling-off expiry.
 
 ## Open questions
 
