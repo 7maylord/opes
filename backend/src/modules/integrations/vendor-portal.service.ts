@@ -49,6 +49,17 @@ interface PortalAddressRow {
   version: number;
   created_at: Date;
 }
+interface PortalChangeRow {
+  id: string;
+  previous_address: string | null;
+  new_address: string;
+  status: string;
+  created_at: Date;
+  approved_at: Date | null;
+  cooling_off_until: Date | null;
+  activated_at: Date | null;
+  rejected_at: Date | null;
+}
 interface PortalInvoiceRow {
   id: string;
   invoice_number: string;
@@ -243,10 +254,12 @@ export class VendorPortalService {
     return this.database.withOrganizationScope(
       access.organization_id,
       async (database) => {
-        const [addresses, invoices] = await Promise.all([
+        const [addresses, invoices, changes] = await Promise.all([
           database.query<PortalAddressRow>(
             `SELECT id,payout_address,status,version,created_at FROM opes.vendor_payout_addresses
-           WHERE organization_id=$1 AND vendor_id=$2 ORDER BY version DESC`,
+           WHERE organization_id=$1 AND vendor_id=$2
+           ORDER BY CASE status WHEN 'VERIFIED_ACTIVE' THEN 0 WHEN 'PENDING_REVIEW' THEN 1 ELSE 2 END,
+             version DESC`,
             [access.organization_id, access.vendor_id],
           ),
           database.query<PortalInvoiceRow>(
@@ -262,14 +275,46 @@ export class VendorPortalService {
            ORDER BY version.obligation_id,version.version DESC`,
             [access.organization_id, access.vendor_id],
           ),
+          database.query<PortalChangeRow>(
+            `SELECT request.id,previous.payout_address AS previous_address,
+              target.payout_address AS new_address,request.status,request.created_at,
+              request.approved_at,request.cooling_off_until,request.activated_at,
+              request.rejected_at
+             FROM opes.vendor_payout_change_requests request
+             LEFT JOIN opes.vendor_payout_addresses previous
+               ON previous.organization_id=request.organization_id
+              AND previous.id=request.previous_address_id
+             JOIN opes.vendor_payout_addresses target
+               ON target.organization_id=request.organization_id
+              AND target.id=request.new_address_id
+             WHERE request.organization_id=$1 AND request.vendor_id=$2
+             ORDER BY request.created_at DESC`,
+            [access.organization_id, access.vendor_id],
+          ),
         ]);
         return {
           payoutAddresses: addresses.rows.map((row) => ({
             id: row.id,
-            payoutAddress: row.payout_address,
+            maskedAddress: maskPayoutAddress(row.payout_address),
             status: row.status,
             version: row.version,
             createdAt: row.created_at,
+          })),
+          changeRequests: changes.rows.map((row) => ({
+            id: row.id,
+            maskedPreviousAddress:
+              row.previous_address === null
+                ? null
+                : maskPayoutAddress(row.previous_address),
+            maskedNewAddress: maskPayoutAddress(row.new_address),
+            status: row.status,
+            createdAt: row.created_at,
+            approvedAt: row.approved_at,
+            coolingOffUntil: row.cooling_off_until,
+            nextEligiblePaymentAt:
+              row.status === 'COOLING_OFF' ? row.cooling_off_until : null,
+            activatedAt: row.activated_at,
+            rejectedAt: row.rejected_at,
           })),
           invoices: invoices.rows.map((row) => ({
             id: row.id,
@@ -555,6 +600,11 @@ function mapSubmission(row: SubmissionRow): VendorPortalSubmission {
     createdAt: row.created_at,
     submittedAt: row.submitted_at,
   };
+}
+export function maskPayoutAddress(value: string): string {
+  const address = value.trim();
+  if (address.length <= 10) return '…';
+  return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 function portalContext(access: AccessRow, requestId: string): TenantContext {
   return {

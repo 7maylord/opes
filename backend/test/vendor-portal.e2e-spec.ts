@@ -163,12 +163,21 @@ describe('Vendor portal (e2e)', () => {
     await request(server)
       .get(`/vendor-portal/${token}/status`)
       .expect(200)
-      .expect(({ body }: { body: unknown }) =>
+      .expect(({ body }: { body: unknown }) => {
         expect(body).toMatchObject({
-          payoutAddresses: [{ status: 'VERIFIED_ACTIVE' }],
+          payoutAddresses: [
+            {
+              maskedAddress: '0x4000…0004',
+              status: 'VERIFIED_ACTIVE',
+            },
+          ],
+          changeRequests: [],
           invoices: [],
-        }),
-      );
+        });
+        expect(JSON.stringify(body)).not.toContain(
+          '0x4000000000000000000000000000000000000004',
+        );
+      });
     await request(server)
       .post(`/vendor-portal/${token}/payout-address-change`)
       .send({ payoutAddress: '0x5000000000000000000000000000000000000005' })
@@ -176,6 +185,32 @@ describe('Vendor portal (e2e)', () => {
       .expect(({ body }: { body: unknown }) =>
         expect(body).toMatchObject({ status: 'PENDING_REVIEW' }),
       );
+    const portalStatus = await request(server)
+      .get(`/vendor-portal/${token}/status`)
+      .expect(200);
+    expect(portalStatus.body).toMatchObject({
+      payoutAddresses: [
+        {
+          maskedAddress: '0x4000…0004',
+          status: 'VERIFIED_ACTIVE',
+        },
+        {
+          maskedAddress: '0x5000…0005',
+          status: 'PENDING_REVIEW',
+        },
+      ],
+      changeRequests: [
+        {
+          maskedPreviousAddress: '0x4000…0004',
+          maskedNewAddress: '0x5000…0005',
+          status: 'PENDING_VERIFICATION',
+          nextEligiblePaymentAt: null,
+        },
+      ],
+    });
+    expect(JSON.stringify(portalStatus.body)).not.toContain(
+      '0x5000000000000000000000000000000000000005',
+    );
     const addresses = await database.withOrganizationScope(
       organizationId,
       (sql) =>

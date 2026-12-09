@@ -529,7 +529,8 @@ export async function listVendorPortalSubmissions(token: string) {
   return fetchJson<VendorPortalSubmission[]>(`/vendor-portal/${encodeURIComponent(token)}/submissions`, {});
 }
 export interface VendorPortalStatus {
-  payoutAddresses: Array<{ id: string; payoutAddress: string; status: string; version: number; createdAt: string }>;
+  payoutAddresses: Array<{ id: string; maskedAddress: string; status: string; version: number; createdAt: string }>;
+  changeRequests: Array<{ id: string; maskedPreviousAddress: string | null; maskedNewAddress: string; status: string; createdAt: string; approvedAt: string | null; coolingOffUntil: string | null; nextEligiblePaymentAt: string | null; activatedAt: string | null; rejectedAt: string | null }>;
   invoices: Array<{ id: string; invoiceNumber: string; amountAtomic: string; assetSymbol: string; status: string; executionId: string | null; paymentStatus: string | null; transactionHash: string | null; confirmedAt: string | null }>;
 }
 export function getVendorPortalStatus(token: string) {
