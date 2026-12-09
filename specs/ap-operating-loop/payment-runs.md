@@ -1,9 +1,10 @@
 # Payment runs and approval matrix
 
 Priority: P0
-Status: first backend slice and run-hash slice implemented; full scope specified below
+Status: backend lifecycle controls, run hash, rejection, and audit export implemented; preview and advanced matrix extensions remain
 Related: `PAYMENT_RUNS_PLAN.md`, `backend/migrations/0048_payment_runs.sql`,
-`backend/migrations/0050_payment_run_hash.sql`
+`backend/migrations/0050_payment_run_hash.sql`,
+`backend/migrations/0051_p0_completion.sql`
 
 ## Problem
 
@@ -53,11 +54,28 @@ The matrix must support:
 - explicit rejection, cancellation, and approval expiry;
 - one run-level approval hash in addition to decision-level approval lineage.
 
-The implemented first slice supports amount bands, role eligibility, parallel
-distinct approvals, optional preparer exclusion, and run-level decision approval
-materialization. The run-hash slice adds immutable decision snapshots and a
-run-level approval hash. Vendor risk, entity, department, sequential stages, and
-delegates remain to be built.
+The implemented slice supports amount bands, role eligibility, parallel
+distinct approvals, optional preparer exclusion, explicit rejection,
+cancellation, and run-level decision approval materialization. The run-hash
+slice adds immutable decision snapshots and a run-level approval hash. The audit
+slice records run lifecycle events and exposes an export containing run state,
+items, approvals, audit events, and execution actors. Vendor risk, entity,
+department, sequential stages, and delegates remain to be built.
+
+## Implemented controls
+
+- Draft runs aggregate eligible payable decisions under one route and total.
+- Submission resolves the most specific amount rule, checks enough eligible
+  approvers, and computes the immutable run hash.
+- Distinct approvals are recorded in parallel until the required threshold is
+  reached.
+- A submitted run can be rejected with a reason, closing it without
+  materializing decision approvals.
+- Execution queues eligible items independently and leaves queued items intact
+  when another item fails.
+- Cancellation is limited to draft or pending runs.
+- `GET /payment-runs/:runId/audit` exports the run, item snapshots, approvals,
+  lifecycle audit events, and execution request actors.
 
 ## Run hash
 

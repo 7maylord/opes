@@ -1,6 +1,6 @@
 # Payment runs and approval matrix
 
-Status: first slice and run hash implemented
+Status: lifecycle controls, run hash, rejection, and audit export implemented
 
 ## Problem
 
@@ -26,8 +26,12 @@ approvers, preparer exclusion, or a run-level approval snapshot.
   existing execution pipeline can safely execute the decisions.
 - Queue each approved decision through the existing `PaymentExecutionService`.
 - Record queued and failed run items instead of failing the entire run.
+- Reject a submitted run with a reason without materializing approvals.
+- Record prepare, submit, approval, rejection, cancellation, and execution audit
+  events.
 - Expose authenticated tenant APIs for creating, reading, submitting, approving,
-  executing, and cancelling runs, plus listing and creating approval rules.
+  rejecting, executing, and cancelling runs, exporting the run audit, plus
+  listing and creating approval rules.
 
 ## State machine
 
@@ -35,6 +39,7 @@ approvers, preparer exclusion, or a run-level approval snapshot.
 DRAFT -> PENDING_APPROVAL -> APPROVED -> EXECUTING -> QUEUED
                                                     -> PARTIAL (retryable)
 DRAFT/PENDING_APPROVAL -> CANCELLED
+PENDING_APPROVAL -> REJECTED
 ```
 
 ## Data model
@@ -76,6 +81,6 @@ still owned by the existing worker and reconciliation paths.
 
 - Unit tests for decision validation, rule matching, preparer/role enforcement,
   approval threshold transition, decision-approval materialization, run-hash
-  determinism, execution, and partial failure.
+  determinism, execution, partial failure, rejection, and audit export.
 - Backend lint, build, and unit tests.
-- Database migration applied against the local test database.
+- Database migration applied against a fresh PostgreSQL database.

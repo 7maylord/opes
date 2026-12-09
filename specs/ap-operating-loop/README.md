@@ -8,8 +8,8 @@ or more agent autonomy.
 
 | Priority | Feature | Spec | Status |
 | --- | --- | --- | --- |
-| P0 | Payment runs and configurable approval matrix | [payment-runs.md](payment-runs.md) | First backend slice and run hash implemented |
-| P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | First backend slice and masked vendor history implemented |
+| P0 | Payment runs and configurable approval matrix | [payment-runs.md](payment-runs.md) | Lifecycle controls, run hash, rejection, and audit export implemented |
+| P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | Dual control, masked vendor history, cancellation, cooling-off queue, and audit export implemented |
 | P1 | Fiat payout and off-ramp | [fiat-payout-off-ramp.md](fiat-payout-off-ramp.md) | Specified |
 | P1 | QuickBooks Online and Xero integration | [quickbooks-xero.md](quickbooks-xero.md) | Specified |
 | P2 | Invoice currency, partials, offsets, and terms | [invoice-economics.md](invoice-economics.md) | Specified |
@@ -41,17 +41,18 @@ and out-of-app approvals improve real invoice terms and keep approvals moving.
 
 The current payment-run slice includes the run aggregate, amount-banded approval
 rules, role eligibility, parallel distinct approvals, preparer exclusion,
-decision-approval materialization, partial execution, retry, tenant APIs,
-decision-destination snapshots, and an immutable run-level approval hash. The
-full scope, including vendor/entity/department rules, sequential stages,
-delegates, remittance, and audit export, remains in
-[payment-runs.md](payment-runs.md).
+decision-approval materialization, partial execution, retry, explicit rejection,
+cancellation, tenant APIs, decision-destination snapshots, an immutable
+run-level approval hash, lifecycle audit events, and an audit export. The full
+scope, including vendor/entity/department rules, sequential stages, delegates,
+preview, and remittance, remains in [payment-runs.md](payment-runs.md).
 
 The current payout-change slice includes replacement-address change requests,
 out-of-band verification, two distinct approver records with requester
 exclusion, a fixed 48-hour cooling-off, activation and rejection, payment
-blocking through the existing `PENDING_REVIEW` address state, approval-inbox
-visibility, masked vendor-portal destinations and change history, and audit
-events. The full scope, including configurable risk tiers, exception approval,
-request cancellation, and fiat bank-account changes, remains in
+blocking through the existing `PENDING_REVIEW` address state, cancellation,
+approval-inbox visibility, a finance cooling-off queue, masked vendor-portal
+destinations and change history, and audit events with an audit export. The full
+scope, including configurable risk tiers, exception approval, and fiat
+bank-account changes, remains in
 [payout-change-dual-control.md](payout-change-dual-control.md).

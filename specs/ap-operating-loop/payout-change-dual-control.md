@@ -1,8 +1,10 @@
 # Payout-change dual control
 
 Priority: P0
-Status: first backend slice and masked vendor history implemented
-Related: `vendor_payout_addresses`, vendor portal, approval inbox, payment preflight
+Status: dual control, masked vendor history, cancellation, cooling-off queue, and audit export implemented
+Related: `vendor_payout_addresses`, vendor portal, approval inbox, payment preflight,
+`backend/migrations/0049_payout_change_dual_control.sql`,
+`backend/migrations/0051_p0_completion.sql`
 
 ## Problem
 
@@ -98,16 +100,22 @@ the single-user verification path.
   the new address, and records audit events.
 - Rejection closes the request, rejects the new address, and restores the
   vendor's status from its remaining active addresses.
+- Cancellation is available while the request is awaiting verification,
+  awaiting approval, or cooling off. It rejects the pending address, restores
+  the vendor's status, and records an audit event.
+- `GET /payout-change-requests/cooling-off` is the finance queue, ordered by the
+  next cooling-off expiry.
+- `GET /payout-change-requests/:requestId/audit` exports the request,
+  verification, approvals, and complete audit-event history.
 - The approval inbox exposes pending and cooling-off payout changes.
 - The vendor portal returns masked destinations and change-request history with
-  status, cooling-off, activation, and rejection timestamps. Full destination
-  addresses are never returned by the portal status endpoint.
+  status, cooling-off, activation, rejection, and cancellation timestamps. Full
+  destination addresses are never returned by the portal status endpoint.
 - Tenant APIs live under
   `/organizations/:organizationId/payout-change-requests`.
 
-Still open: request cancellation, configurable cooling-off duration and risk
-tiers, exception approval, fiat bank-account changes, and a dedicated finance
-queue for cooling-off expiry.
+Still open: configurable cooling-off duration and risk tiers, exception
+approval, and fiat bank-account changes.
 
 ## Open questions
 
