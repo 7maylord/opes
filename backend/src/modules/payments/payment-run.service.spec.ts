@@ -460,4 +460,95 @@ describe('payment runs', () => {
     expect(run.status).toBe('PARTIAL');
     expect(run.items[0]?.failureReason).toBe('treasury unavailable');
   });
+
+  it('rejects a submitted run and preserves the rejection reason', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [runRow({ status: 'PENDING_APPROVAL' })],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'REJECTED',
+            rejected_reason: 'Duplicate vendor invoice',
+            rejected_by_membership_id: context.membershipId,
+            rejected_at: new Date('2026-12-09T10:00:00Z'),
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.reject(context, runRow().id, {
+      reason: 'Duplicate vendor invoice',
+    });
+
+    expect(run.status).toBe('REJECTED');
+    expect(run.rejectedReason).toBe('Duplicate vendor invoice');
+    expect(callSql(query, 1)).toContain("status='REJECTED'");
+    expect(callArguments(query, 5)[3]).toBe('payment_run.rejected');
+  });
+
+  it('exports the run lifecycle with approvals and execution actors', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [runRow({ status: 'QUEUED' })] })
+      .mockResolvedValueOnce({
+        rows: [
+          itemRow({
+            status: 'QUEUED',
+            execution_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+            approver_membership_id: context.membershipId,
+            role: 'OWNER',
+            approved_at: new Date('2026-12-09T10:00:00Z'),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            event_type: 'payment_run.submitted',
+            actor_user_id: context.userId,
+            actor_membership_id: context.membershipId,
+            payload: { runHash: `0x${'a'.repeat(64)}` },
+            created_at: new Date('2026-12-09T09:59:00Z'),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+            decision_id: '77777777-7777-4777-8777-777777777777',
+            status: 'PENDING',
+            requested_by_membership_id: context.membershipId,
+            requested_at: new Date('2026-12-09T10:01:00Z'),
+            updated_at: new Date('2026-12-09T10:01:00Z'),
+            failure_reason: null,
+          },
+        ],
+      });
+    const service = serviceWithQuery(query);
+
+    const audit = await service.exportAudit(context, runRow().id);
+
+    expect(audit.run.status).toBe('QUEUED');
+    expect(audit.run.approvals).toHaveLength(1);
+    expect(audit.events[0]?.eventType).toBe('payment_run.submitted');
+    expect(audit.executions[0]?.requestedByMembershipId).toBe(
+      context.membershipId,
+    );
+  });
 });

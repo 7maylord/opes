@@ -58,6 +58,9 @@ interface RunRow {
   submitted_at: Date | null;
   approved_at: Date | null;
   cancelled_at: Date | null;
+  rejected_reason: string | null;
+  rejected_by_membership_id: string | null;
+  rejected_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -138,6 +141,29 @@ export interface CreatePaymentRunRequest {
   decisionIds: string[];
 }
 
+export interface RejectPaymentRunRequest {
+  reason: string;
+}
+
+interface AuditEventRow {
+  id: string;
+  event_type: string;
+  actor_user_id: string | null;
+  actor_membership_id: string | null;
+  payload: Record<string, unknown>;
+  created_at: Date;
+}
+
+interface ExecutionAuditRow {
+  id: string;
+  decision_id: string;
+  status: string;
+  requested_by_membership_id: string;
+  requested_at: Date;
+  updated_at: Date;
+  failure_reason: string | null;
+}
+
 export interface PaymentRunItemResponse {
   id: string;
   decisionId: string;
@@ -171,6 +197,9 @@ export interface PaymentRunResponse {
   submittedAt: string | null;
   approvedAt: string | null;
   cancelledAt: string | null;
+  rejectedReason: string | null;
+  rejectedByMembershipId: string | null;
+  rejectedAt: string | null;
   createdAt: string;
   updatedAt: string;
   items: PaymentRunItemResponse[];
@@ -321,6 +350,7 @@ export class PaymentRunService {
             asset_symbol,route_environment,route_chain_id,required_approvals,
             approver_roles,exclude_preparer,approval_rule_id,
             prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
+            rejected_reason,rejected_by_membership_id,rejected_at,
             created_at,updated_at
         `,
         [
@@ -370,7 +400,16 @@ export class PaymentRunService {
         ],
       );
 
-      return readRunDetail(database, context.organizationId, run.id);
+      const response = await readRunDetail(
+        database,
+        context.organizationId,
+        run.id,
+      );
+      await recordRunAudit(database, context, 'payment_run.created', run.id, {
+        itemCount: decisions.rows.length,
+        totalAmountAtomic: total.toString(),
+      });
+      return response;
     });
   }
 
@@ -529,7 +568,20 @@ export class PaymentRunService {
           runHash,
         ],
       );
-      return readRunDetail(database, context.organizationId, id);
+      const response = await readRunDetail(
+        database,
+        context.organizationId,
+        id,
+      );
+      await recordRunAudit(database, context, 'payment_run.submitted', id, {
+        runHash,
+        requiredApprovals,
+        approverRoles: roles,
+        excludePreparer,
+        itemCount: itemSnapshots.rows.length,
+        totalAmountAtomic: snapshotTotal.toString(),
+      });
+      return response;
     });
   }
 
@@ -602,7 +654,149 @@ export class PaymentRunService {
           [context.organizationId, id],
         );
       }
-      return readRunDetail(database, context.organizationId, id);
+      const response = await readRunDetail(
+        database,
+        context.organizationId,
+        id,
+      );
+      await recordRunAudit(
+        database,
+        context,
+        'payment_run.approval_recorded',
+        id,
+        {
+          approvalCount: count.rows[0]?.count ?? 0,
+          requiredApprovals: run.required_approvals,
+          completed: response.status === 'APPROVED',
+        },
+      );
+      return response;
+    });
+  }
+
+  async reject(
+    context: TenantContext,
+    runId: string,
+    input: RejectPaymentRunRequest,
+  ): Promise<PaymentRunResponse> {
+    if (!approvalRoles.includes(context.role as ApprovalRole)) {
+      throw new ForbiddenException(
+        'Only owners, admins and approvers can reject payment runs',
+      );
+    }
+    const id = requireUuid(runId, 'runId');
+    const reason = requireText(input.reason, 'reason', 3, 500);
+
+    return this.database.withTenant(context, async (database) => {
+      const run = await lockRun(database, context.organizationId, id);
+      if (run.status !== 'PENDING_APPROVAL') {
+        throw new ConflictException(
+          'Only submitted payment runs can be rejected',
+        );
+      }
+      await database.query(
+        `
+          UPDATE opes.payment_runs
+             SET status='REJECTED',rejected_reason=$3,
+                 rejected_by_membership_id=$4,rejected_at=now(),updated_at=now()
+           WHERE organization_id=$1 AND id=$2
+        `,
+        [context.organizationId, id, reason, context.membershipId],
+      );
+      const response = await readRunDetail(
+        database,
+        context.organizationId,
+        id,
+      );
+      await recordRunAudit(database, context, 'payment_run.rejected', id, {
+        reason,
+        runHash: run.run_hash,
+      });
+      return response;
+    });
+  }
+
+  async exportAudit(
+    context: TenantContext,
+    runId: string,
+  ): Promise<{
+    schemaVersion: number;
+    exportedAt: string;
+    run: PaymentRunResponse;
+    executions: Array<{
+      id: string;
+      decisionId: string;
+      status: string;
+      requestedByMembershipId: string;
+      requestedAt: string;
+      updatedAt: string;
+      failureReason: string | null;
+    }>;
+    events: Array<{
+      id: string;
+      eventType: string;
+      actorUserId: string | null;
+      actorMembershipId: string | null;
+      payload: Record<string, unknown>;
+      createdAt: string;
+    }>;
+  }> {
+    if (!approvalRoles.includes(context.role as ApprovalRole)) {
+      throw new ForbiddenException(
+        'Only owners, admins and approvers can export payment-run audits',
+      );
+    }
+    const id = requireUuid(runId, 'runId');
+
+    return this.database.withTenant(context, async (database) => {
+      const run = await readRunDetail(database, context.organizationId, id);
+      const events = await database.query<AuditEventRow>(
+        `
+          SELECT id,event_type,actor_user_id,actor_membership_id,payload,
+            created_at
+          FROM opes.audit_events
+          WHERE organization_id=$1 AND subject_type='PAYMENT_RUN'
+            AND subject_id=$2
+          ORDER BY created_at ASC,id ASC
+        `,
+        [context.organizationId, id],
+      );
+      const executions = await database.query<ExecutionAuditRow>(
+        `
+          SELECT execution.id,item.decision_id,execution.status,
+            execution.requested_by_membership_id,execution.requested_at,
+            execution.updated_at,execution.failure_reason
+          FROM opes.payment_executions AS execution
+          JOIN opes.payment_run_items AS item
+            ON item.organization_id=execution.organization_id
+           AND item.decision_id=execution.decision_id
+          WHERE item.organization_id=$1 AND item.run_id=$2
+          ORDER BY execution.requested_at ASC
+        `,
+        [context.organizationId, id],
+      );
+      return {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        run,
+        executions: executions.rows.map((execution) => ({
+          id: execution.id,
+          decisionId: execution.decision_id,
+          status: execution.status,
+          requestedByMembershipId: execution.requested_by_membership_id,
+          requestedAt: execution.requested_at.toISOString(),
+          updatedAt: execution.updated_at.toISOString(),
+          failureReason: execution.failure_reason,
+        })),
+        events: events.rows.map((event) => ({
+          id: event.id,
+          eventType: event.event_type,
+          actorUserId: event.actor_user_id,
+          actorMembershipId: event.actor_membership_id,
+          payload: event.payload,
+          createdAt: event.created_at.toISOString(),
+        })),
+      };
     });
   }
 
@@ -699,7 +893,14 @@ export class PaymentRunService {
         ],
       ),
     );
-    return this.get(context, id);
+    const response = await this.get(context, id);
+    await this.database.withTenant(context, (database) =>
+      recordRunAudit(database, context, 'payment_run.executed', id, {
+        queued,
+        failed,
+      }),
+    );
+    return response;
   }
 
   async cancel(
@@ -724,7 +925,13 @@ export class PaymentRunService {
         `,
         [context.organizationId, id],
       );
-      return readRunDetail(database, context.organizationId, id);
+      const response = await readRunDetail(
+        database,
+        context.organizationId,
+        id,
+      );
+      await recordRunAudit(database, context, 'payment_run.cancelled', id, {});
+      return response;
     });
   }
 }
@@ -741,6 +948,7 @@ async function lockRun(
         asset_symbol,route_environment,route_chain_id,required_approvals,
         approver_roles,exclude_preparer,approval_rule_id,
         prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
+        rejected_reason,rejected_by_membership_id,rejected_at,
         created_at,updated_at
       FROM opes.payment_runs
       WHERE organization_id=$1 AND id=$2
@@ -852,6 +1060,7 @@ async function readRunDetail(
         asset_symbol,route_environment,route_chain_id,required_approvals,
         approver_roles,exclude_preparer,approval_rule_id,
         prepared_by_membership_id,submitted_at,approved_at,cancelled_at,
+        rejected_reason,rejected_by_membership_id,rejected_at,
         created_at,updated_at
       FROM opes.payment_runs
       WHERE organization_id=$1 AND id=$2
@@ -895,6 +1104,9 @@ async function readRunDetail(
     submittedAt: run.submitted_at?.toISOString() ?? null,
     approvedAt: run.approved_at?.toISOString() ?? null,
     cancelledAt: run.cancelled_at?.toISOString() ?? null,
+    rejectedReason: run.rejected_reason,
+    rejectedByMembershipId: run.rejected_by_membership_id,
+    rejectedAt: run.rejected_at?.toISOString() ?? null,
     createdAt: run.created_at.toISOString(),
     updatedAt: run.updated_at.toISOString(),
     items: items.rows.map((item) => ({
@@ -989,6 +1201,47 @@ function requirePrepareRole(context: TenantContext): void {
       'Only owners and admins can prepare payment runs',
     );
   }
+}
+
+function requireText(
+  value: string | undefined,
+  field: string,
+  minimum: number,
+  maximum: number,
+): string {
+  const text = value?.trim();
+  if (text === undefined || text.length < minimum || text.length > maximum) {
+    throw new BadRequestException(
+      `${field} must be between ${minimum} and ${maximum} characters`,
+    );
+  }
+  return text;
+}
+
+async function recordRunAudit(
+  database: TenantDatabase,
+  context: TenantContext,
+  eventType: string,
+  subjectId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await database.query(
+    `
+      INSERT INTO opes.audit_events(
+        organization_id,actor_user_id,actor_membership_id,event_type,
+        subject_type,subject_id,payload
+      )
+      VALUES($1,$2,$3,$4,'PAYMENT_RUN',$5,$6::jsonb)
+    `,
+    [
+      context.organizationId,
+      context.userId,
+      context.membershipId,
+      eventType,
+      subjectId,
+      JSON.stringify(payload),
+    ],
+  );
 }
 
 function failureMessage(error: unknown): string {

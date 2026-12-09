@@ -12,7 +12,10 @@ import { SessionService } from '../../core/auth/session.service';
 import { TenantContextService } from '../../core/database/tenant-context.service';
 import { resolveCorrelationId } from '../../core/http/correlation-id';
 import { PaymentRunService } from './payment-run.service';
-import type { CreatePaymentRunRequest } from './payment-run.service';
+import type {
+  CreatePaymentRunRequest,
+  RejectPaymentRunRequest,
+} from './payment-run.service';
 
 @Controller('organizations/:organizationId/payment-runs')
 export class PaymentRunController {
@@ -30,6 +33,19 @@ export class PaymentRunController {
   ) {
     return this.runs.list(
       await this.context(organizationId, authorization, correlationId),
+    );
+  }
+
+  @Get(':runId/audit')
+  async audit(
+    @Param('organizationId') organizationId: string,
+    @Param('runId') runId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-correlation-id') correlationId?: string,
+  ) {
+    return this.runs.exportAudit(
+      await this.context(organizationId, authorization, correlationId),
+      runId,
     );
   }
 
@@ -82,6 +98,21 @@ export class PaymentRunController {
     return this.runs.approve(
       await this.context(organizationId, authorization, correlationId),
       runId,
+    );
+  }
+
+  @Post(':runId/reject')
+  async reject(
+    @Param('organizationId') organizationId: string,
+    @Param('runId') runId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+    @Body() body: RejectPaymentRunRequest,
+  ) {
+    return this.runs.reject(
+      await this.context(organizationId, authorization, correlationId),
+      runId,
+      body,
     );
   }
 
