@@ -1,7 +1,7 @@
 # Payout-change dual control
 
 Priority: P0
-Status: first backend slice implemented
+Status: first backend slice and masked vendor history implemented
 Related: `vendor_payout_addresses`, vendor portal, approval inbox, payment preflight
 
 ## Problem
@@ -99,12 +99,15 @@ the single-user verification path.
 - Rejection closes the request, rejects the new address, and restores the
   vendor's status from its remaining active addresses.
 - The approval inbox exposes pending and cooling-off payout changes.
+- The vendor portal returns masked destinations and change-request history with
+  status, cooling-off, activation, and rejection timestamps. Full destination
+  addresses are never returned by the portal status endpoint.
 - Tenant APIs live under
   `/organizations/:organizationId/payout-change-requests`.
 
 Still open: request cancellation, configurable cooling-off duration and risk
-tiers, exception approval, masked vendor-portal history, fiat bank-account
-changes, and a dedicated finance queue for cooling-off expiry.
+tiers, exception approval, fiat bank-account changes, and a dedicated finance
+queue for cooling-off expiry.
 
 ## Open questions
 
