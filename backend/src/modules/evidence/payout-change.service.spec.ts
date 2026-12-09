@@ -315,4 +315,92 @@ describe('payout change dual control', () => {
       "status='VERIFIED_ACTIVE'",
     );
   });
+
+  it('cancels an in-flight change and releases the pending address', async () => {
+    const cancelled = requestRow({
+      status: 'CANCELLED',
+      cancelled_reason: 'Vendor withdrew the request',
+      cancelled_by_membership_id: context.membershipId,
+      cancelled_at: new Date(),
+    });
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [requestRow({ status: 'PENDING_APPROVAL' })],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [cancelled] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const result = await service.cancel(context, requestRow().id, {
+      reason: 'Vendor withdrew the request',
+    });
+
+    expect(result.status).toBe('CANCELLED');
+    expect((query.mock.calls as unknown[][])[1]?.[0]).toContain(
+      "status='CANCELLED'",
+    );
+    expect((query.mock.calls as unknown[][])[2]?.[0]).toContain(
+      "status='REJECTED'",
+    );
+  });
+
+  it('lists only cooling-off changes in expiry order for finance', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          requestRow({
+            status: 'COOLING_OFF',
+            cooling_off_until: new Date('2026-12-10T10:00:00Z'),
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const result = await service.coolingOffQueue(context);
+
+    expect(result[0]?.status).toBe('COOLING_OFF');
+    expect((query.mock.calls as unknown[][])[0]?.[0]).toContain(
+      "status='COOLING_OFF'",
+    );
+  });
+
+  it('exports the request and its audit events', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          requestRow({
+            status: 'REJECTED',
+            rejected_reason: 'Vendor could not confirm the account',
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+            event_type: 'vendor.payout_change_rejected',
+            actor_user_id: context.userId,
+            actor_membership_id: context.membershipId,
+            payload: { reason: 'Vendor could not confirm the account' },
+            created_at: new Date('2026-12-08T12:00:00Z'),
+          },
+        ],
+      });
+    const service = serviceWithQuery(query);
+
+    const result = await service.exportAudit(context, requestRow().id);
+
+    expect(result.request.status).toBe('REJECTED');
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0]?.eventType).toBe('vendor.payout_change_rejected');
+  });
 });

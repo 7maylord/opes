@@ -13,6 +13,7 @@ import { TenantContextService } from '../../core/database/tenant-context.service
 import { resolveCorrelationId } from '../../core/http/correlation-id';
 import { PayoutChangeService } from './payout-change.service';
 import type {
+  CancelPayoutChangeRequest,
   RecordPayoutChangeVerificationRequest,
   RejectPayoutChangeRequest,
 } from './payout-change.service';
@@ -33,6 +34,30 @@ export class PayoutChangeController {
   ) {
     return this.changes.list(
       await this.context(organizationId, authorization, correlationId),
+    );
+  }
+
+  @Get('cooling-off')
+  async coolingOffQueue(
+    @Param('organizationId') organizationId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-correlation-id') correlationId?: string,
+  ) {
+    return this.changes.coolingOffQueue(
+      await this.context(organizationId, authorization, correlationId),
+    );
+  }
+
+  @Get(':requestId/audit')
+  async audit(
+    @Param('organizationId') organizationId: string,
+    @Param('requestId') requestId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-correlation-id') correlationId?: string,
+  ) {
+    return this.changes.exportAudit(
+      await this.context(organizationId, authorization, correlationId),
+      requestId,
     );
   }
 
@@ -86,6 +111,21 @@ export class PayoutChangeController {
     @Body() body: RejectPayoutChangeRequest,
   ) {
     return this.changes.reject(
+      await this.context(organizationId, authorization, correlationId),
+      requestId,
+      body,
+    );
+  }
+
+  @Post(':requestId/cancel')
+  async cancel(
+    @Param('organizationId') organizationId: string,
+    @Param('requestId') requestId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+    @Body() body: CancelPayoutChangeRequest,
+  ) {
+    return this.changes.cancel(
       await this.context(organizationId, authorization, correlationId),
       requestId,
       body,

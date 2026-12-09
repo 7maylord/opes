@@ -39,6 +39,9 @@ interface PayoutChangeRow {
   rejected_reason: string | null;
   rejected_by_membership_id: string | null;
   rejected_at: Date | null;
+  cancelled_reason: string | null;
+  cancelled_by_membership_id: string | null;
+  cancelled_at: Date | null;
   activated_by_membership_id: string | null;
   activated_at: Date | null;
   approval_count: number;
@@ -53,6 +56,15 @@ interface PayoutChangeApprovalRow {
   approved_at: Date;
 }
 
+interface PayoutAuditEventRow {
+  id: string;
+  event_type: string;
+  actor_user_id: string | null;
+  actor_membership_id: string | null;
+  payload: Record<string, unknown>;
+  created_at: Date;
+}
+
 export interface RecordPayoutChangeVerificationRequest {
   callbackVerified?: boolean;
   knownContactVerified?: boolean;
@@ -61,6 +73,10 @@ export interface RecordPayoutChangeVerificationRequest {
 }
 
 export interface RejectPayoutChangeRequest {
+  reason: string;
+}
+
+export interface CancelPayoutChangeRequest {
   reason: string;
 }
 
@@ -95,6 +111,9 @@ export interface PayoutChangeResponse {
   rejectedReason: string | null;
   rejectedByMembershipId: string | null;
   rejectedAt: string | null;
+  cancelledReason: string | null;
+  cancelledByMembershipId: string | null;
+  cancelledAt: string | null;
   activatedByMembershipId: string | null;
   activatedAt: string | null;
   requiredApprovals: number;
@@ -141,6 +160,76 @@ export class PayoutChangeService {
     return this.database.withTenant(context, (database) =>
       this.readRequest(database, context.organizationId, id),
     );
+  }
+
+  async coolingOffQueue(
+    context: TenantContext,
+  ): Promise<PayoutChangeResponse[]> {
+    requireApprovalRole(context);
+    return this.database.withTenant(context, async (database) => {
+      const result = await database.query<PayoutChangeRow>(
+        `${selectRequestSql}
+         WHERE request.organization_id=$1 AND request.status='COOLING_OFF'
+         ORDER BY request.cooling_off_until ASC
+         LIMIT 100`,
+        [context.organizationId],
+      );
+      return Promise.all(
+        result.rows.map((row) => this.addApprovals(database, row)),
+      );
+    });
+  }
+
+  async exportAudit(
+    context: TenantContext,
+    requestId: string,
+  ): Promise<{
+    schemaVersion: number;
+    exportedAt: string;
+    request: PayoutChangeResponse;
+    events: Array<{
+      id: string;
+      eventType: string;
+      actorUserId: string | null;
+      actorMembershipId: string | null;
+      payload: Record<string, unknown>;
+      createdAt: string;
+    }>;
+  }> {
+    requireApprovalRole(context);
+    const id = requireUuid(requestId, 'requestId');
+    return this.database.withTenant(context, async (database) => {
+      const request = await this.readRequest(
+        database,
+        context.organizationId,
+        id,
+      );
+      const events = await database.query<PayoutAuditEventRow>(
+        `
+          SELECT id,event_type,actor_user_id,actor_membership_id,payload,
+            created_at
+          FROM opes.audit_events
+          WHERE organization_id=$1
+            AND subject_type='vendor_payout_change_request'
+            AND subject_id=$2
+          ORDER BY created_at ASC,id ASC
+        `,
+        [context.organizationId, id],
+      );
+      return {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        request,
+        events: events.rows.map((event) => ({
+          id: event.id,
+          eventType: event.event_type,
+          actorUserId: event.actor_user_id,
+          actorMembershipId: event.actor_membership_id,
+          payload: event.payload,
+          createdAt: event.created_at.toISOString(),
+        })),
+      };
+    });
   }
 
   async recordVerification(
@@ -266,7 +355,7 @@ export class PayoutChangeService {
 
     return this.database.withTenant(context, async (database) => {
       const request = await lockRequest(database, context.organizationId, id);
-      if (['ACTIVATED', 'REJECTED'].includes(request.status)) {
+      if (['ACTIVATED', 'REJECTED', 'CANCELLED'].includes(request.status)) {
         throw new ConflictException('Payout change is already closed');
       }
       await database.query(
@@ -290,6 +379,58 @@ export class PayoutChangeService {
         request.vendor_id,
       );
       await audit(database, context, 'vendor.payout_change_rejected', id, {
+        reason,
+      });
+      return this.readRequest(database, context.organizationId, id);
+    });
+  }
+
+  async cancel(
+    context: TenantContext,
+    requestId: string,
+    input: CancelPayoutChangeRequest,
+  ): Promise<PayoutChangeResponse> {
+    const id = requireUuid(requestId, 'requestId');
+    const reason = requireText(input.reason, 'reason', 3, 500);
+
+    return this.database.withTenant(context, async (database) => {
+      const request = await lockRequest(database, context.organizationId, id);
+      if (
+        !approvalRoles.includes(context.role as ApprovalRole) &&
+        request.requested_by_membership_id !== context.membershipId
+      ) {
+        throw new ForbiddenException(
+          'Only finance roles or the requester can cancel a payout change',
+        );
+      }
+      if (
+        !['PENDING_VERIFICATION', 'PENDING_APPROVAL', 'COOLING_OFF'].includes(
+          request.status,
+        )
+      ) {
+        throw new ConflictException('Payout change is already closed');
+      }
+      await database.query(
+        `
+          UPDATE opes.vendor_payout_change_requests
+             SET status='CANCELLED',cancelled_reason=$3,
+                 cancelled_by_membership_id=$4,cancelled_at=now(),updated_at=now()
+           WHERE organization_id=$1 AND id=$2
+        `,
+        [context.organizationId, id, reason, context.membershipId],
+      );
+      await database.query(
+        `UPDATE opes.vendor_payout_addresses
+            SET status='REJECTED',updated_at=now()
+          WHERE organization_id=$1 AND id=$2`,
+        [context.organizationId, request.new_address_id],
+      );
+      await restoreVendorStatus(
+        database,
+        context.organizationId,
+        request.vendor_id,
+      );
+      await audit(database, context, 'vendor.payout_change_cancelled', id, {
         reason,
       });
       return this.readRequest(database, context.organizationId, id);
@@ -456,6 +597,8 @@ const selectRequestSql = `
     request.verified_by_membership_id,request.verified_at,
     request.cooling_off_hours,request.cooling_off_until,request.approved_at,
     request.rejected_reason,request.rejected_by_membership_id,request.rejected_at,
+    request.cancelled_reason,request.cancelled_by_membership_id,
+    request.cancelled_at,
     request.activated_by_membership_id,request.activated_at,
     (SELECT count(*)::int FROM opes.vendor_payout_change_approvals approval
       WHERE approval.organization_id=request.organization_id
@@ -563,6 +706,9 @@ function mapRequest(
     rejectedReason: row.rejected_reason,
     rejectedByMembershipId: row.rejected_by_membership_id,
     rejectedAt: row.rejected_at?.toISOString() ?? null,
+    cancelledReason: row.cancelled_reason,
+    cancelledByMembershipId: row.cancelled_by_membership_id,
+    cancelledAt: row.cancelled_at?.toISOString() ?? null,
     activatedByMembershipId: row.activated_by_membership_id,
     activatedAt: row.activated_at?.toISOString() ?? null,
     requiredApprovals: REQUIRED_APPROVALS,
