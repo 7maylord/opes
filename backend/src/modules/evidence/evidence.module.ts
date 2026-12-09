@@ -6,6 +6,8 @@ import { EvidenceController } from './evidence.controller';
 import { EvidenceService } from './evidence.service';
 import { InvoiceModelService } from './invoice-model.service';
 import { PayoutChangeController } from './payout-change.controller';
+import { PayoutChangePolicyController } from './payout-change-policy.controller';
+import { PayoutChangePolicyService } from './payout-change-policy.service';
 import { PayoutChangeService } from './payout-change.service';
 import { ProcurementEvidenceController } from './procurement-evidence.controller';
 import { ProcurementEvidenceService } from './procurement-evidence.service';
@@ -16,6 +18,7 @@ import { ProcurementEvidenceService } from './procurement-evidence.service';
     EvidenceController,
     ProcurementEvidenceController,
     PayoutChangeController,
+    PayoutChangePolicyController,
   ],
   providers: [
     EvidenceService,
@@ -24,6 +27,7 @@ import { ProcurementEvidenceService } from './procurement-evidence.service';
     InvoiceModelService,
     ProcurementEvidenceService,
     PayoutChangeService,
+    PayoutChangePolicyService,
   ],
   exports: [
     EvidenceService,

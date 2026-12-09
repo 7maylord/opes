@@ -1,10 +1,11 @@
 # Payout-change dual control
 
 Priority: P0
-Status: dual control, masked vendor history, cancellation, cooling-off queue, and audit export implemented
+Status: dual control, masked vendor history, cancellation, cooling-off queue, configurable risk tiers, exception approval, and audit export implemented
 Related: `vendor_payout_addresses`, vendor portal, approval inbox, payment preflight,
 `backend/migrations/0049_payout_change_dual_control.sql`,
-`backend/migrations/0051_p0_completion.sql`
+`backend/migrations/0051_p0_completion.sql`,
+`backend/migrations/0053_payout_change_policy.sql`
 
 ## Problem
 
@@ -94,10 +95,18 @@ the single-user verification path.
   confirmation or a signed vendor confirmation.
 - Two distinct `OWNER`, `ADMIN`, or `APPROVER` memberships must approve; the
   requester is excluded.
-- Final approval starts a 48-hour cooling-off period. The new address remains
-  `PENDING_REVIEW`, so invoices and payment decisions cannot bind to it.
-- Activation after cooling-off supersedes the prior active address, activates
-  the new address, and records audit events.
+- Final approval starts a cooling-off period selected by the vendor's risk
+  category. The new address remains `PENDING_REVIEW`, so invoices and payment
+  decisions cannot bind to it.
+- Cooling-off durations are configurable per organization through
+  `GET/PUT /payout-change-policy`, defaulting to 24 hours for low risk, 48 for
+  standard, and 72 for high risk.
+- A non-requester can approve a separately audited cooling-off exception with an
+  explicit reason and expiry through
+  `POST /payout-change-requests/:requestId/exception`. Activation uses the
+  exception only while it is unexpired.
+- Activation after cooling-off or an active exception supersedes the prior
+  active address, activates the new address, and records audit events.
 - Rejection closes the request, rejects the new address, and restores the
   vendor's status from its remaining active addresses.
 - Cancellation is available while the request is awaiting verification,
@@ -114,12 +123,10 @@ the single-user verification path.
 - Tenant APIs live under
   `/organizations/:organizationId/payout-change-requests`.
 
-Still open: configurable cooling-off duration and risk tiers, exception
-approval, and fiat bank-account changes.
+Still open: fiat bank-account changes.
 
 ## Open questions
 
-- Default cooling-off duration by organization and vendor risk category.
 - Whether bank-account changes for fiat payouts use the same aggregate or a
   provider-specific extension.
 - Whether high-risk vendors require a third approver or a second verification

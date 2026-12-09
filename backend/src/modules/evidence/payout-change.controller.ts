@@ -13,6 +13,7 @@ import { TenantContextService } from '../../core/database/tenant-context.service
 import { resolveCorrelationId } from '../../core/http/correlation-id';
 import { PayoutChangeService } from './payout-change.service';
 import type {
+  ApprovePayoutChangeExceptionRequest,
   CancelPayoutChangeRequest,
   RecordPayoutChangeVerificationRequest,
   RejectPayoutChangeRequest,
@@ -126,6 +127,21 @@ export class PayoutChangeController {
     @Body() body: CancelPayoutChangeRequest,
   ) {
     return this.changes.cancel(
+      await this.context(organizationId, authorization, correlationId),
+      requestId,
+      body,
+    );
+  }
+
+  @Post(':requestId/exception')
+  async approveException(
+    @Param('organizationId') organizationId: string,
+    @Param('requestId') requestId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+    @Body() body: ApprovePayoutChangeExceptionRequest,
+  ) {
+    return this.changes.approveException(
       await this.context(organizationId, authorization, correlationId),
       requestId,
       body,

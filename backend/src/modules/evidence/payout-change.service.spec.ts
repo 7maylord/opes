@@ -30,6 +30,7 @@ function requestRow(overrides: Record<string, unknown> = {}) {
     organization_id: context.organizationId,
     vendor_id: '66666666-6666-4666-8666-666666666666',
     vendor_name: 'Acme Supply',
+    vendor_risk_category: 'STANDARD',
     previous_address_id: '77777777-7777-4777-8777-777777777777',
     new_address_id: '88888888-8888-4888-8888-888888888888',
     new_payout_address: '0x0000000000000000000000000000000000000008',
@@ -46,6 +47,10 @@ function requestRow(overrides: Record<string, unknown> = {}) {
     cooling_off_hours: 48,
     cooling_off_until: null,
     approved_at: null,
+    exception_reason: null,
+    exception_expires_at: null,
+    exception_approved_by_membership_id: null,
+    exception_approved_at: null,
     rejected_reason: null,
     rejected_by_membership_id: null,
     rejected_at: null,
@@ -172,6 +177,7 @@ describe('payout change dual control', () => {
       })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ count: 2 }] })
+      .mockResolvedValueOnce({ rows: [{ hours: 48 }] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({
@@ -198,7 +204,7 @@ describe('payout change dual control', () => {
 
     expect(result.status).toBe('COOLING_OFF');
     expect(result.coolingOffUntil).not.toBeNull();
-    expect((query.mock.calls as unknown[][])[3]?.[0]).toContain(
+    expect((query.mock.calls as unknown[][])[4]?.[0]).toContain(
       'cooling_off_until',
     );
   });
@@ -280,6 +286,75 @@ describe('payout change dual control', () => {
     expect((query.mock.calls as unknown[][])[3]?.[0]).toContain(
       "status='VERIFIED_ACTIVE'",
     );
+  });
+
+  it('allows activation during cooling-off with an active non-requester exception', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          requestRow({
+            status: 'COOLING_OFF',
+            cooling_off_until: new Date(Date.now() + 6 * 3_600_000),
+            exception_reason: 'Emergency payroll correction',
+            exception_expires_at: new Date(Date.now() + 3_600_000),
+            exception_approved_by_membership_id:
+              'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            exception_approved_at: new Date(),
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            environment: 'arc-testnet',
+            chain_id: 5042002,
+            asset_address: '0x0000000000000000000000000000000000000001',
+            status: 'PENDING_REVIEW',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [requestRow({ status: 'ACTIVATED', activated_at: new Date() })],
+      })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const result = await service.activate(context, requestRow().id);
+
+    expect(result.status).toBe('ACTIVATED');
+    const auditCall = (query.mock.calls as unknown[][]).find((call) =>
+      Array.isArray(call[1])
+        ? call[1].includes('vendor.payout_change_activated')
+        : false,
+    );
+    expect(auditCall?.[1]).toEqual(
+      expect.arrayContaining([expect.stringContaining('exceptionUsed')]),
+    );
+  });
+
+  it('prevents the requester from approving a cooling-off exception', async () => {
+    const query = jest.fn().mockResolvedValueOnce({
+      rows: [
+        requestRow({
+          status: 'COOLING_OFF',
+          cooling_off_until: new Date(Date.now() + 3_600_000),
+          requested_by_membership_id: context.membershipId,
+        }),
+      ],
+    });
+
+    await expect(
+      serviceWithQuery(query).approveException(context, requestRow().id, {
+        reason: 'Emergency payroll correction',
+        expiresAt: new Date(Date.now() + 1_800_000).toISOString(),
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('rejects the change and restores the vendor to its active-address state', async () => {

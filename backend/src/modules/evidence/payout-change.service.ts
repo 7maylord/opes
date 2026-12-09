@@ -20,6 +20,7 @@ interface PayoutChangeRow {
   organization_id: string;
   vendor_id: string;
   vendor_name: string;
+  vendor_risk_category: string;
   previous_address_id: string | null;
   new_address_id: string;
   new_payout_address: string;
@@ -36,6 +37,10 @@ interface PayoutChangeRow {
   cooling_off_hours: number;
   cooling_off_until: Date | null;
   approved_at: Date | null;
+  exception_reason: string | null;
+  exception_expires_at: Date | null;
+  exception_approved_by_membership_id: string | null;
+  exception_approved_at: Date | null;
   rejected_reason: string | null;
   rejected_by_membership_id: string | null;
   rejected_at: Date | null;
@@ -80,6 +85,11 @@ export interface CancelPayoutChangeRequest {
   reason: string;
 }
 
+export interface ApprovePayoutChangeExceptionRequest {
+  reason: string;
+  expiresAt: string;
+}
+
 export interface PayoutChangeApprovalResponse {
   id: string;
   approverMembershipId: string;
@@ -91,6 +101,7 @@ export interface PayoutChangeResponse {
   id: string;
   vendorId: string;
   vendorName: string;
+  vendorRiskCategory: string;
   previousAddressId: string | null;
   newAddressId: string;
   newPayoutAddress: string;
@@ -107,6 +118,11 @@ export interface PayoutChangeResponse {
   verifiedAt: string | null;
   coolingOffHours: number;
   coolingOffUntil: string | null;
+  exceptionReason: string | null;
+  exceptionExpiresAt: string | null;
+  exceptionApprovedByMembershipId: string | null;
+  exceptionApprovedAt: string | null;
+  exceptionActive: boolean;
   approvedAt: string | null;
   rejectedReason: string | null;
   rejectedByMembershipId: string | null;
@@ -326,20 +342,91 @@ export class PayoutChangeService {
         [context.organizationId, id],
       );
       if ((count.rows[0]?.count ?? 0) >= REQUIRED_APPROVALS) {
+        const coolingOffHours = await resolveCoolingOffHours(
+          database,
+          context.organizationId,
+          request.vendor_risk_category,
+        );
         await database.query(
           `
             UPDATE opes.vendor_payout_change_requests
                SET status='COOLING_OFF',approved_at=now(),
-                   cooling_off_until=now()+make_interval(hours=>cooling_off_hours),
+                   cooling_off_hours=$3,
+                   cooling_off_until=now()+make_interval(hours=>$3),
                    updated_at=now()
              WHERE organization_id=$1 AND id=$2
           `,
-          [context.organizationId, id],
+          [context.organizationId, id, coolingOffHours],
         );
         await audit(database, context, 'vendor.payout_change_approved', id, {
           approvalCount: count.rows[0]?.count ?? 0,
+          coolingOffHours,
+          vendorRiskCategory: request.vendor_risk_category,
         });
       }
+      return this.readRequest(database, context.organizationId, id);
+    });
+  }
+
+  async approveException(
+    context: TenantContext,
+    requestId: string,
+    input: ApprovePayoutChangeExceptionRequest,
+  ): Promise<PayoutChangeResponse> {
+    requireApprovalRole(context);
+    const id = requireUuid(requestId, 'requestId');
+    const reason = requireText(input.reason, 'reason', 3, 500);
+    const expiresAt = requireFutureDate(input.expiresAt, 'expiresAt');
+
+    return this.database.withTenant(context, async (database) => {
+      const request = await lockRequest(database, context.organizationId, id);
+      if (request.status !== 'COOLING_OFF') {
+        throw new ConflictException('Payout change is not in cooling-off');
+      }
+      if (request.requested_by_membership_id === context.membershipId) {
+        throw new ForbiddenException(
+          'The requester cannot approve a cooling-off exception',
+        );
+      }
+      if (
+        request.cooling_off_until !== null &&
+        expiresAt.getTime() > request.cooling_off_until.getTime()
+      ) {
+        throw new BadRequestException(
+          'Exception expiry cannot exceed the cooling-off end',
+        );
+      }
+      if (
+        request.exception_expires_at !== null &&
+        request.exception_expires_at.getTime() > Date.now()
+      ) {
+        throw new ConflictException(
+          'An active cooling-off exception already exists',
+        );
+      }
+      await database.query(
+        `
+          UPDATE opes.vendor_payout_change_requests
+             SET exception_reason=$3,exception_expires_at=$4,
+                 exception_approved_by_membership_id=$5,
+                 exception_approved_at=now(),updated_at=now()
+           WHERE organization_id=$1 AND id=$2
+        `,
+        [
+          context.organizationId,
+          id,
+          reason,
+          expiresAt.toISOString(),
+          context.membershipId,
+        ],
+      );
+      await audit(
+        database,
+        context,
+        'vendor.payout_change_exception_approved',
+        id,
+        { reason, expiresAt: expiresAt.toISOString() },
+      );
       return this.readRequest(database, context.organizationId, id);
     });
   }
@@ -449,10 +536,17 @@ export class PayoutChangeService {
       if (request.status !== 'COOLING_OFF') {
         throw new ConflictException('Payout change is not in cooling-off');
       }
-      if (
-        request.cooling_off_until === null ||
-        request.cooling_off_until.getTime() > Date.now()
-      ) {
+      const coolingOffElapsed =
+        request.cooling_off_until !== null &&
+        request.cooling_off_until.getTime() <= Date.now();
+      const exceptionActive =
+        request.exception_reason !== null &&
+        request.exception_expires_at != null &&
+        request.exception_expires_at.getTime() > Date.now() &&
+        request.exception_approved_by_membership_id !== null &&
+        request.exception_approved_by_membership_id !==
+          request.requested_by_membership_id;
+      if (!coolingOffElapsed && !exceptionActive) {
         throw new ConflictException(
           'Payout change cooling-off has not elapsed',
         );
@@ -522,6 +616,8 @@ export class PayoutChangeService {
       );
       await audit(database, context, 'vendor.payout_change_activated', id, {
         newAddressId: request.new_address_id,
+        exceptionUsed: exceptionActive,
+        exceptionReason: exceptionActive ? request.exception_reason : null,
       });
       return this.readRequest(database, context.organizationId, id);
     });
@@ -588,6 +684,7 @@ export async function recordPayoutChangeRequest(
 const selectRequestSql = `
   SELECT request.id,request.organization_id,request.vendor_id,
     vendor.display_name AS vendor_name,
+    vendor.risk_category AS vendor_risk_category,
     request.previous_address_id,request.new_address_id,
     address.payout_address AS new_payout_address,
     request.requested_by_membership_id,
@@ -596,6 +693,8 @@ const selectRequestSql = `
     request.signed_confirmation,request.verification_notes,
     request.verified_by_membership_id,request.verified_at,
     request.cooling_off_hours,request.cooling_off_until,request.approved_at,
+    request.exception_reason,request.exception_expires_at,
+    request.exception_approved_by_membership_id,request.exception_approved_at,
     request.rejected_reason,request.rejected_by_membership_id,request.rejected_at,
     request.cancelled_reason,request.cancelled_by_membership_id,
     request.cancelled_at,
@@ -684,6 +783,7 @@ function mapRequest(
     id: row.id,
     vendorId: row.vendor_id,
     vendorName: row.vendor_name,
+    vendorRiskCategory: row.vendor_risk_category ?? 'STANDARD',
     previousAddressId: row.previous_address_id,
     newAddressId: row.new_address_id,
     newPayoutAddress: row.new_payout_address,
@@ -702,6 +802,16 @@ function mapRequest(
     verifiedAt: row.verified_at?.toISOString() ?? null,
     coolingOffHours: row.cooling_off_hours,
     coolingOffUntil: row.cooling_off_until?.toISOString() ?? null,
+    exceptionReason: row.exception_reason,
+    exceptionExpiresAt: row.exception_expires_at?.toISOString() ?? null,
+    exceptionApprovedByMembershipId: row.exception_approved_by_membership_id,
+    exceptionApprovedAt: row.exception_approved_at?.toISOString() ?? null,
+    exceptionActive:
+      row.exception_expires_at != null &&
+      row.exception_expires_at.getTime() > Date.now() &&
+      row.exception_approved_by_membership_id !== null &&
+      row.exception_approved_by_membership_id !==
+        row.requested_by_membership_id,
     approvedAt: row.approved_at?.toISOString() ?? null,
     rejectedReason: row.rejected_reason,
     rejectedByMembershipId: row.rejected_by_membership_id,
@@ -765,4 +875,39 @@ function normalizeNotes(
     throw new BadRequestException('notes must be at most 2000 characters');
   }
   return text || null;
+}
+
+async function resolveCoolingOffHours(
+  database: TenantDatabase,
+  organizationId: string,
+  riskCategory: string,
+): Promise<number> {
+  const result = await database.query<{ hours: number }>(
+    `
+      SELECT CASE $2
+        WHEN 'LOW' THEN COALESCE(policy.low_risk_hours,24)
+        WHEN 'HIGH' THEN COALESCE(policy.high_risk_hours,72)
+        ELSE COALESCE(policy.standard_risk_hours,48)
+      END::int AS hours
+      FROM (SELECT 1) AS seed
+      LEFT JOIN opes.payout_change_policies policy
+        ON policy.organization_id=$1
+    `,
+    [organizationId, riskCategory],
+  );
+  return result.rows[0]?.hours ?? 48;
+}
+
+function requireFutureDate(value: unknown, name: string): Date {
+  if (typeof value !== 'string') {
+    throw new BadRequestException(`${name} must be an ISO timestamp`);
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new BadRequestException(`${name} must be an ISO timestamp`);
+  }
+  if (date.getTime() <= Date.now()) {
+    throw new BadRequestException(`${name} must be in the future`);
+  }
+  return date;
 }
