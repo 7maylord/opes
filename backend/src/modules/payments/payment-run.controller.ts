@@ -14,6 +14,7 @@ import { resolveCorrelationId } from '../../core/http/correlation-id';
 import { PaymentRunService } from './payment-run.service';
 import type {
   CreatePaymentRunRequest,
+  PaymentRunPreviewRequest,
   RejectPaymentRunRequest,
 } from './payment-run.service';
 
@@ -49,6 +50,32 @@ export class PaymentRunController {
     );
   }
 
+  @Get(':runId/remittance')
+  async remittance(
+    @Param('organizationId') organizationId: string,
+    @Param('runId') runId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-correlation-id') correlationId?: string,
+  ) {
+    return this.runs.remittance(
+      await this.context(organizationId, authorization, correlationId),
+      runId,
+    );
+  }
+
+  @Post(':runId/remittance/resend')
+  async resendRemittance(
+    @Param('organizationId') organizationId: string,
+    @Param('runId') runId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-correlation-id') correlationId?: string,
+  ) {
+    return this.runs.resendRemittance(
+      await this.context(organizationId, authorization, correlationId),
+      runId,
+    );
+  }
+
   @Get(':runId')
   async get(
     @Param('organizationId') organizationId: string,
@@ -59,6 +86,19 @@ export class PaymentRunController {
     return this.runs.get(
       await this.context(organizationId, authorization, correlationId),
       runId,
+    );
+  }
+
+  @Post('preview')
+  async preview(
+    @Param('organizationId') organizationId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+    @Body() body: PaymentRunPreviewRequest,
+  ) {
+    return this.runs.preview(
+      await this.context(organizationId, authorization, correlationId),
+      body,
     );
   }
 

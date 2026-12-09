@@ -1,10 +1,11 @@
 # Payment runs and approval matrix
 
 Priority: P0
-Status: backend lifecycle controls, run hash, rejection, and audit export implemented; preview and advanced matrix extensions remain
+Status: backend lifecycle controls, run hash, rejection, audit export, preview, remittance, and advanced matrix extensions implemented
 Related: `PAYMENT_RUNS_PLAN.md`, `backend/migrations/0048_payment_runs.sql`,
 `backend/migrations/0050_payment_run_hash.sql`,
-`backend/migrations/0051_p0_completion.sql`
+`backend/migrations/0051_p0_completion.sql`,
+`backend/migrations/0052_payment_approval_matrix.sql`
 
 ## Problem
 
@@ -54,28 +55,41 @@ The matrix must support:
 - explicit rejection, cancellation, and approval expiry;
 - one run-level approval hash in addition to decision-level approval lineage.
 
-The implemented slice supports amount bands, role eligibility, parallel
-distinct approvals, optional preparer exclusion, explicit rejection,
-cancellation, and run-level decision approval materialization. The run-hash
-slice adds immutable decision snapshots and a run-level approval hash. The audit
-slice records run lifecycle events and exposes an export containing run state,
-items, approvals, audit events, and execution actors. Vendor risk, entity,
-department, sequential stages, and delegates remain to be built.
+The implemented slice supports amount bands, vendor risk category, legal
+entity, department, sequential and parallel approval stages, N-of-M approval
+within a stage, role eligibility, preparer exclusion, expiring delegation
+windows, explicit rejection, cancellation, and approval expiry. Submission
+resolves the most specific matching rule, snapshots the resolved stages on the
+run, and includes the matrix in the run-level approval hash. Approvers can act
+directly or through an active delegation for an eligible delegator.
 
 ## Implemented controls
 
-- Draft runs aggregate eligible payable decisions under one route and total.
-- Submission resolves the most specific amount rule, checks enough eligible
-  approvers, and computes the immutable run hash.
-- Distinct approvals are recorded in parallel until the required threshold is
-  reached.
+- Draft runs aggregate eligible payable decisions under one route and total,
+  recording legal entity, department, and the highest vendor risk category.
+- Submission resolves the most specific rule across amount, vendor risk, legal
+  entity, and department, checks enough eligible approvers for every stage, and
+  computes the immutable run hash.
+- Approval stages run sequentially, with N-of-M distinct approvals inside each
+  stage. Delegates may approve for an eligible delegator during an active,
+  unexpired window.
 - A submitted run can be rejected with a reason, closing it without
   materializing decision approvals.
 - Execution queues eligible items independently and leaves queued items intact
   when another item fails.
 - Cancellation is limited to draft or pending runs.
+- `POST /payment-runs/preview` returns total, liquidity, duplicate, address,
+  expiry, policy-block, and matrix blockers before a run is created.
+- `GET /payment-runs/:runId/remittance` returns invoice, vendor, execution, and
+  payment-advice delivery evidence; `POST /payment-runs/:runId/remittance/resend`
+  requeues advice delivery.
 - `GET /payment-runs/:runId/audit` exports the run, item snapshots, approvals,
   lifecycle audit events, and execution request actors.
+- Vendor risk categories are managed through
+  `GET /vendors` and `PUT /vendors/:vendorId/risk-category`.
+- Approval delegations are managed through
+  `GET/POST /payment-approval-delegations` and
+  `POST /payment-approval-delegations/:delegationId/revoke`.
 
 ## Run hash
 
@@ -85,7 +99,8 @@ creation. Submission resolves the approval rule and computes a deterministic
 `0x`-prefixed SHA-256 hash over:
 
 - the organization, run, total, asset, and route;
-- the preparer and resolved approval policy;
+- the legal entity, department, and vendor risk category;
+- the preparer and resolved approval matrix, including every stage;
 - every item snapshot, ordered by decision id.
 
 The hash is stored on the run and exposed as `runHash`. Approval is refused when
@@ -94,15 +109,18 @@ destinations that were approved, independent of later reads of the decision.
 
 ## Batch preview
 
-Preview must be computed before submission and rechecked at execution:
+`POST /payment-runs/preview` computes before submission:
 
 - total debit and per-currency totals;
-- available operating liquidity and reservations;
+- available operating liquidity and whether it covers the selected total;
 - expired or expiring decisions and approvals;
 - blocked policy checks;
 - duplicate invoices or duplicate vendor destinations;
-- recent payout-detail changes and cooling-off status;
-- decisions already claimed by another run or execution.
+- vendor addresses that are not active, including cooling-off destinations;
+- decisions already claimed by another run or execution;
+- the resolved vendor risk category and sequential approval matrix.
+
+Execution still revalidates each decision through the existing preflight path.
 
 ## Execution and failure handling
 
@@ -133,7 +151,7 @@ Export must show, per run and per item:
 - submit and approve/reject with matrix context;
 - preview before submission;
 - item-level status and failure detail;
-- remittance download and resend;
+- remittance JSON evidence and resend;
 - audit export;
 - finance dashboard for due, blocked, and awaiting-approval payables.
 

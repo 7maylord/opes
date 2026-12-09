@@ -38,19 +38,26 @@ const input = {
 
 describe('payment approval rules', () => {
   it('creates an amount-banded rule with distinct roles', async () => {
-    const query = jest.fn().mockResolvedValueOnce({
-      rows: [
-        {
-          id: '55555555-5555-4555-8555-555555555555',
-          min_amount_atomic: '0',
-          max_amount_atomic: '1000000000',
-          required_approvals: 2,
-          approver_roles: ['OWNER', 'ADMIN'],
-          exclude_preparer: true,
-          created_at: new Date('2026-12-02T10:00:00Z'),
-        },
-      ],
-    });
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            min_amount_atomic: '0',
+            max_amount_atomic: '1000000000',
+            required_approvals: 2,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: true,
+            vendor_risk_categories: ['LOW', 'STANDARD', 'HIGH'],
+            legal_entities: [],
+            departments: [],
+            stages: null,
+            created_at: new Date('2026-12-02T10:00:00Z'),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
 
     const rule = await serviceWithQuery(query).create(context, input);
 
@@ -58,6 +65,14 @@ describe('payment approval rules', () => {
       requiredApprovals: 2,
       approverRoles: ['OWNER', 'ADMIN'],
       excludePreparer: true,
+      stages: [
+        {
+          order: 1,
+          requiredApprovals: 2,
+          approverRoles: ['OWNER', 'ADMIN'],
+          excludePreparer: true,
+        },
+      ],
     });
     expect(callArguments(query, 0)).toEqual([
       context.organizationId,
@@ -66,6 +81,9 @@ describe('payment approval rules', () => {
       2,
       ['OWNER', 'ADMIN'],
       true,
+      ['LOW', 'STANDARD', 'HIGH'],
+      [],
+      [],
       context.membershipId,
     ]);
   });

@@ -9,6 +9,7 @@ import {
 } from '../../core/database/database.service';
 import { TenantContext } from '../../core/database/tenant-context';
 import { PaymentExecutionService } from './payment-execution.service';
+import { LiquidityService } from '../treasury/liquidity.service';
 import {
   computePaymentRunHash,
   PaymentRunService,
@@ -37,6 +38,11 @@ function serviceWithQuery(
       requestDecisionExecution: jest.fn(),
       ...executions,
     } as unknown as PaymentExecutionService,
+    {
+      getTreasuryPosition: jest.fn().mockResolvedValue({
+        availableLiquidityAtomic: '1000000',
+      }),
+    } as unknown as LiquidityService,
   );
 }
 
@@ -59,14 +65,23 @@ function runRow(overrides: Record<string, unknown> = {}) {
     asset_symbol: 'USDC',
     route_environment: 'arc-testnet',
     route_chain_id: 5042002,
+    legal_entity: null,
+    department: null,
+    vendor_risk_category: 'STANDARD',
     required_approvals: 1,
     approver_roles: ['OWNER', 'ADMIN', 'APPROVER'],
     exclude_preparer: false,
     approval_rule_id: null,
+    approval_stages: [],
+    current_approval_stage: 1,
+    approval_expires_at: new Date('2026-12-10T10:00:00Z'),
     prepared_by_membership_id: context.membershipId,
     submitted_at: null,
     approved_at: null,
     cancelled_at: null,
+    rejected_reason: null,
+    rejected_by_membership_id: null,
+    rejected_at: null,
     created_at: new Date('2026-12-02T10:00:00Z'),
     updated_at: new Date('2026-12-02T10:00:00Z'),
     ...overrides,
@@ -89,6 +104,7 @@ function itemRow(overrides: Record<string, unknown> = {}) {
 function decisionRow(overrides: Record<string, unknown> = {}) {
   return {
     id: '77777777-7777-4777-8777-777777777777',
+    source_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
     decision_version: 1,
     source_version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
     amount_atomic: '250',
@@ -100,6 +116,8 @@ function decisionRow(overrides: Record<string, unknown> = {}) {
     route_environment: 'arc-testnet',
     route_chain_id: 5042002,
     route_asset_symbol: 'USDC',
+    vendor_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    vendor_risk_category: 'STANDARD',
     expires_at: new Date(Date.now() + 86_400_000),
     has_block: false,
     has_execution: false,
@@ -168,6 +186,104 @@ describe('payment runs', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('previews the resolved matrix without creating a run', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            ...decisionRow(),
+            vendor_name: 'Acme Supply',
+            invoice_number: 'INV-100',
+            address_status: 'VERIFIED_ACTIVE',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            required_approvals: 1,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: false,
+            vendor_risk_categories: ['STANDARD'],
+            legal_entities: ['US'],
+            departments: ['AP'],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            stage_order: 1,
+            required_approvals: 1,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: false,
+          },
+        ],
+      });
+    const service = serviceWithQuery(query);
+
+    const preview = await service.preview(context, {
+      decisionIds: [decisionRow().id],
+      legalEntity: 'US',
+      department: 'AP',
+    });
+
+    expect(preview.ready).toBe(true);
+    expect(preview.totalAmountAtomic).toBe('250');
+    expect(preview.vendorRiskCategory).toBe('STANDARD');
+    expect(preview.matchingRuleId).toBe('99999999-9999-4999-8999-999999999999');
+    expect(preview.approvalStages).toEqual([
+      {
+        order: 1,
+        requiredApprovals: 1,
+        approverRoles: ['OWNER', 'ADMIN'],
+        excludePreparer: false,
+      },
+    ]);
+    expect(preview.items[0]?.blockers).toEqual([]);
+  });
+
+  it('preview blocks duplicate destinations and inactive vendor addresses', async () => {
+    const first = {
+      ...decisionRow(),
+      vendor_name: 'Acme Supply',
+      invoice_number: 'INV-100',
+      address_status: 'PENDING_REVIEW',
+    };
+    const second = {
+      ...decisionRow({
+        id: '88888888-8888-4888-8888-888888888888',
+        source_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        destination_address: '0x0000000000000000000000000000000000000002',
+      }),
+      vendor_name: 'Acme Supply',
+      invoice_number: 'INV-101',
+      address_status: 'VERIFIED_ACTIVE',
+    };
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [first, second] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const preview = await service.preview(context, {
+      decisionIds: [first.id, second.id],
+    });
+
+    expect(preview.ready).toBe(false);
+    expect(preview.items[0]?.blockers.map((blocker) => blocker.code)).toContain(
+      'DUPLICATE_DESTINATION',
+    );
+    expect(preview.items[0]?.blockers.map((blocker) => blocker.code)).toContain(
+      'ADDRESS_NOT_ACTIVE',
+    );
+    expect(preview.items[1]?.blockers.map((blocker) => blocker.code)).toContain(
+      'DUPLICATE_DESTINATION',
+    );
+  });
+
   it('submits against the most specific matching approval rule', async () => {
     const query = jest
       .fn()
@@ -176,6 +292,19 @@ describe('payment runs', () => {
         rows: [
           {
             id: '99999999-9999-4999-8999-999999999999',
+            required_approvals: 2,
+            approver_roles: ['OWNER', 'ADMIN'],
+            exclude_preparer: true,
+            vendor_risk_categories: ['LOW', 'STANDARD', 'HIGH'],
+            legal_entities: [],
+            departments: [],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            stage_order: 1,
             required_approvals: 2,
             approver_roles: ['OWNER', 'ADMIN'],
             exclude_preparer: true,
@@ -210,6 +339,7 @@ describe('payment runs', () => {
         ],
       })
       .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     const service = serviceWithQuery(query);
 
@@ -218,7 +348,7 @@ describe('payment runs', () => {
     expect(run.status).toBe('PENDING_APPROVAL');
     expect(run.requiredApprovals).toBe(2);
     expect(run.runHash).toBe(`0x${'e'.repeat(64)}`);
-    const update = callArguments(query, 4);
+    const update = callArguments(query, 5);
     expect(update.slice(0, 6)).toEqual([
       context.organizationId,
       runRow().id,
@@ -228,6 +358,14 @@ describe('payment runs', () => {
       true,
     ]);
     expect(update[6]).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(JSON.parse(update[7] as string)).toEqual([
+      {
+        order: 1,
+        requiredApprovals: 2,
+        approverRoles: ['OWNER', 'ADMIN'],
+        excludePreparer: true,
+      },
+    ]);
   });
 
   it('rejects submission when item snapshots disagree with the run total', async () => {
@@ -336,14 +474,17 @@ describe('payment runs', () => {
       serviceWithQuery(preparedBySelf).approve(context, runRow().id),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
-    const wrongRole = jest.fn().mockResolvedValueOnce({
-      rows: [
-        runRow({
-          status: 'PENDING_APPROVAL',
-          approver_roles: ['APPROVER'],
-        }),
-      ],
-    });
+    const wrongRole = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            approver_roles: ['APPROVER'],
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
     await expect(
       serviceWithQuery(wrongRole).approve(context, runRow().id),
     ).rejects.toBeInstanceOf(ForbiddenException);
@@ -355,12 +496,15 @@ describe('payment runs', () => {
       .mockResolvedValueOnce({
         rows: [runRow({ status: 'PENDING_APPROVAL', required_approvals: 2 })],
       })
-      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }],
+      })
       .mockResolvedValueOnce({ rows: [{ count: 1 }] })
       .mockResolvedValueOnce({
         rows: [runRow({ status: 'PENDING_APPROVAL', required_approvals: 2 })],
       })
       .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     const service = serviceWithQuery(query);
 
@@ -369,13 +513,132 @@ describe('payment runs', () => {
     expect(run.status).toBe('PENDING_APPROVAL');
   });
 
+  it('advances to the next stage after the stage threshold is met', async () => {
+    const stages = [
+      {
+        order: 1,
+        requiredApprovals: 1,
+        approverRoles: ['OWNER'],
+        excludePreparer: false,
+      },
+      {
+        order: 2,
+        requiredApprovals: 1,
+        approverRoles: ['ADMIN'],
+        excludePreparer: false,
+      },
+    ];
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            approval_stages: stages,
+            current_approval_stage: 1,
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }],
+      })
+      .mockResolvedValueOnce({ rows: [{ count: 1 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            approval_stages: stages,
+            current_approval_stage: 2,
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    const run = await service.approve(context, runRow().id);
+
+    expect(run.status).toBe('PENDING_APPROVAL');
+    expect(run.currentApprovalStage).toBe(2);
+    expect(callSql(query, 3)).toContain('current_approval_stage=$3');
+  });
+
+  it('allows an active delegate to approve for the delegator', async () => {
+    const stages = [
+      {
+        order: 1,
+        requiredApprovals: 2,
+        approverRoles: ['APPROVER'],
+        excludePreparer: false,
+      },
+    ];
+    const delegatorMembershipId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            approval_stages: stages,
+            current_approval_stage: 1,
+            required_approvals: 2,
+            approver_roles: ['APPROVER'],
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            approver_membership_id: delegatorMembershipId,
+            role: 'APPROVER',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }],
+      })
+      .mockResolvedValueOnce({ rows: [{ count: 1 }] })
+      .mockResolvedValueOnce({
+        rows: [
+          runRow({
+            status: 'PENDING_APPROVAL',
+            approval_stages: stages,
+            current_approval_stage: 1,
+            required_approvals: 2,
+            approver_roles: ['APPROVER'],
+          }),
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    const service = serviceWithQuery(query);
+
+    await service.approve(context, runRow().id);
+
+    expect(callArguments(query, 2)).toEqual([
+      context.organizationId,
+      runRow().id,
+      delegatorMembershipId,
+      'APPROVER',
+      1,
+      context.membershipId,
+      '99999999-9999-4999-8999-999999999999',
+    ]);
+  });
+
   it('materializes decision approvals when the run threshold is reached', async () => {
     const query = jest
       .fn()
       .mockResolvedValueOnce({
         rows: [runRow({ status: 'PENDING_APPROVAL' })],
       })
-      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }],
+      })
       .mockResolvedValueOnce({ rows: [{ count: 1 }] })
       .mockResolvedValueOnce({
         rows: [
@@ -399,6 +662,7 @@ describe('payment runs', () => {
         rows: [runRow({ status: 'APPROVED', approved_at: new Date() })],
       })
       .mockResolvedValueOnce({ rows: [itemRow()] })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     const service = serviceWithQuery(query);
 
