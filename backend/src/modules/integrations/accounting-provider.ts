@@ -1,12 +1,20 @@
-export type AccountingProvider = 'ODOO' | 'ERPNEXT';
+import { createHash } from 'node:crypto';
+
+export type AccountingProvider = 'ODOO' | 'ERPNEXT' | 'QUICKBOOKS' | 'XERO';
 export type AccountingRecordType =
   'VENDOR' | 'PURCHASE_ORDER' | 'PURCHASE_RECEIPT' | 'VENDOR_BILL';
+
+export type AccountingProviderCredentials =
+  | OdooCredentials
+  | ErpNextCredentials
+  | QuickBooksCredentials
+  | XeroCredentials;
 
 export interface AccountingProviderConfig {
   provider: AccountingProvider;
   baseUrl: string;
   databaseName: string | null;
-  credentials: OdooCredentials | ErpNextCredentials;
+  credentials: AccountingProviderCredentials;
 }
 
 export interface OdooCredentials {
@@ -17,6 +25,27 @@ export interface ErpNextCredentials {
   apiKey: string;
   apiSecret: string;
 }
+
+interface OAuthCredentials {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  accessToken?: string;
+  accessTokenExpiresAt?: string;
+}
+
+export interface QuickBooksCredentials extends OAuthCredentials {
+  realmId: string;
+}
+
+export interface XeroCredentials extends OAuthCredentials {
+  tenantId: string;
+}
+
+export const QUICKBOOKS_BASE_URL = 'https://quickbooks.api.intuit.com';
+export const QUICKBOOKS_SANDBOX_BASE_URL =
+  'https://sandbox-quickbooks.api.intuit.com';
+export const XERO_BASE_URL = 'https://api.xero.com';
 
 export interface ImportedAccountingRecord {
   recordType: AccountingRecordType;
@@ -148,14 +177,47 @@ const ERPNEXT_DOCTYPES: ReadonlyArray<{
   },
 ];
 
+const QUICKBOOKS_ENTITIES: ReadonlyArray<{
+  recordType: AccountingRecordType;
+  entity: string;
+}> = [
+  { recordType: 'VENDOR', entity: 'Vendor' },
+  { recordType: 'PURCHASE_ORDER', entity: 'PurchaseOrder' },
+  { recordType: 'VENDOR_BILL', entity: 'Bill' },
+];
+
+const XERO_ENTITIES: ReadonlyArray<{
+  recordType: AccountingRecordType;
+  path: string;
+  responseKey: string;
+  where?: string;
+}> = [
+  { recordType: 'VENDOR', path: 'Contacts', responseKey: 'Contacts' },
+  {
+    recordType: 'PURCHASE_ORDER',
+    path: 'PurchaseOrders',
+    responseKey: 'PurchaseOrders',
+  },
+  { recordType: 'PURCHASE_RECEIPT', path: 'Receipts', responseKey: 'Receipts' },
+  {
+    recordType: 'VENDOR_BILL',
+    path: 'Invoices',
+    responseKey: 'Invoices',
+    where: 'Type=="ACCPAY"',
+  },
+];
+
 export async function fetchAccountingRecords(
   config: AccountingProviderConfig,
   cursor: Date | null,
   request: Request = fetch,
 ): Promise<ImportedAccountingRecord[]> {
-  return config.provider === 'ODOO'
-    ? fetchOdoo(config, cursor, request)
-    : fetchErpNext(config, cursor, request);
+  if (config.provider === 'ODOO') return fetchOdoo(config, cursor, request);
+  if (config.provider === 'ERPNEXT')
+    return fetchErpNext(config, cursor, request);
+  if (config.provider === 'QUICKBOOKS')
+    return fetchQuickBooks(config, cursor, request);
+  return fetchXero(config, cursor, request);
 }
 
 export async function writeSettlementNote(
@@ -179,22 +241,92 @@ export async function writeSettlementNote(
     return scalarReference((result as { id?: unknown }).id, externalBillId);
   }
 
-  const result = await jsonRequest(
-    request,
-    `${config.baseUrl}/api/resource/Comment`,
-    {
-      method: 'POST',
-      headers: erpNextHeaders(config),
-      body: JSON.stringify({
-        comment_type: 'Comment',
-        reference_doctype: 'Purchase Invoice',
-        reference_name: externalBillId,
-        content: note,
-      }),
+  if (config.provider === 'ERPNEXT') {
+    const result = await jsonRequest(
+      request,
+      `${config.baseUrl}/api/resource/Comment`,
+      {
+        method: 'POST',
+        headers: erpNextHeaders(config),
+        body: JSON.stringify({
+          comment_type: 'Comment',
+          reference_doctype: 'Purchase Invoice',
+          reference_name: externalBillId,
+          content: note,
+        }),
+      },
+    );
+    const data = (result as { data?: { name?: unknown } }).data;
+    return scalarReference(data?.name, externalBillId);
+  }
+
+  if (config.provider === 'QUICKBOOKS')
+    return writeQuickBooksSettlementNote(config, externalBillId, note, request);
+  return writeXeroSettlementNote(config, externalBillId, note, request);
+}
+
+export async function refreshAccountingCredentials(
+  config: AccountingProviderConfig,
+  request: Request = fetch,
+): Promise<{ config: AccountingProviderConfig; refreshed: boolean }> {
+  if (config.provider !== 'QUICKBOOKS' && config.provider !== 'XERO')
+    return { config, refreshed: false };
+
+  const credentials = config.credentials as
+    QuickBooksCredentials | XeroCredentials;
+  if (credentials.accessToken && credentials.accessTokenExpiresAt) {
+    const expiresAt = Date.parse(credentials.accessTokenExpiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now() + 60_000)
+      return { config, refreshed: false };
+  }
+
+  const tokenUrl =
+    config.provider === 'QUICKBOOKS'
+      ? 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer'
+      : 'https://identity.xero.com/connect/token';
+  const basic = Buffer.from(
+    `${credentials.clientId}:${credentials.clientSecret}`,
+  ).toString('base64');
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: credentials.refreshToken,
+  });
+  const token = await jsonRequest(request, tokenUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${basic}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
     },
+    body: body.toString(),
+  });
+  const response = requireObject(token, 'OAuth token response');
+  const accessToken = requireTextValue(
+    response.access_token,
+    'OAuth access token',
   );
-  const data = (result as { data?: { name?: unknown } }).data;
-  return scalarReference(data?.name, externalBillId);
+  const expiresIn = Number(response.expires_in);
+  if (!Number.isFinite(expiresIn) || expiresIn <= 0)
+    throw new Error('OAuth access token expiry is invalid');
+  const refreshToken =
+    typeof response.refresh_token === 'string' && response.refresh_token.trim()
+      ? response.refresh_token
+      : credentials.refreshToken;
+
+  return {
+    config: {
+      ...config,
+      credentials: {
+        ...credentials,
+        accessToken,
+        accessTokenExpiresAt: new Date(
+          Date.now() + expiresIn * 1000,
+        ).toISOString(),
+        refreshToken,
+      },
+    },
+    refreshed: true,
+  };
 }
 
 async function fetchOdoo(
@@ -278,6 +410,176 @@ async function fetchErpNext(
   return records;
 }
 
+async function fetchQuickBooks(
+  config: AccountingProviderConfig,
+  cursor: Date | null,
+  request: Request,
+): Promise<ImportedAccountingRecord[]> {
+  const credentials = config.credentials as QuickBooksCredentials;
+  const records: ImportedAccountingRecord[] = [];
+  for (const definition of QUICKBOOKS_ENTITIES) {
+    for (let offset = 0; offset < 10_000; offset += 100) {
+      const where = cursor
+        ? ` where MetaData.LastUpdatedTime >= '${quickBooksDate(cursor)}'`
+        : '';
+      const query = `select * from ${definition.entity}${where} orderby MetaData.LastUpdatedTime asc startposition ${offset + 1} maxresults 100`;
+      const params = new URLSearchParams({ query, minorversion: '75' });
+      const response = await jsonRequest(
+        request,
+        `${config.baseUrl}/v3/company/${encodeURIComponent(credentials.realmId)}/query?${params}`,
+        { method: 'GET', headers: quickBooksHeaders(config) },
+      );
+      const object = requireObject(response, 'QuickBooks query response');
+      const queryResponse = requireObject(
+        object.QueryResponse,
+        'QuickBooks QueryResponse',
+      );
+      const page = queryResponse[definition.entity] ?? [];
+      if (!Array.isArray(page))
+        throw new Error(
+          `QuickBooks ${definition.entity} returned invalid data`,
+        );
+      for (const raw of page) {
+        records.push(
+          normalizeQuickBooks(
+            definition.recordType,
+            requireObject(raw, `QuickBooks ${definition.entity} record`),
+          ),
+        );
+      }
+      if (page.length < 100) break;
+      if (offset === 9_900)
+        throw new Error(`QuickBooks ${definition.entity} exceeded sync limit`);
+    }
+  }
+  return records;
+}
+
+async function fetchXero(
+  config: AccountingProviderConfig,
+  cursor: Date | null,
+  request: Request,
+): Promise<ImportedAccountingRecord[]> {
+  const records: ImportedAccountingRecord[] = [];
+  for (const definition of XERO_ENTITIES) {
+    for (let pageNumber = 1; pageNumber <= 100; pageNumber += 1) {
+      const params = new URLSearchParams({
+        page: String(pageNumber),
+        pageSize: '100',
+      });
+      if (definition.where) params.set('where', definition.where);
+      const headers = xeroHeaders(config);
+      if (cursor) headers['If-Modified-Since'] = cursor.toUTCString();
+      const response = await jsonRequest(
+        request,
+        `${config.baseUrl}/api.xro/2.0/${definition.path}?${params}`,
+        { method: 'GET', headers },
+      );
+      if (response === null) break;
+      const object = requireObject(response, `Xero ${definition.path}`);
+      const page = object[definition.responseKey];
+      if (!Array.isArray(page))
+        throw new Error(`Xero ${definition.path} returned invalid data`);
+      for (const raw of page) {
+        const record = requireObject(raw, `Xero ${definition.path} record`);
+        if (definition.recordType === 'VENDOR' && record.IsSupplier !== true)
+          continue;
+        records.push(normalizeXero(definition.recordType, record));
+      }
+      if (page.length < 100) break;
+      if (pageNumber === 100)
+        throw new Error(`Xero ${definition.path} exceeded sync limit`);
+    }
+  }
+  return records;
+}
+
+function normalizeQuickBooks(
+  recordType: AccountingRecordType,
+  raw: Record<string, unknown>,
+): ImportedAccountingRecord {
+  const metadata = optionalObject(raw.MetaData);
+  const paymentStatus =
+    recordType === 'VENDOR_BILL'
+      ? Number(raw.Balance ?? raw.TotalAmt ?? 0) > 0
+        ? 'UNPAID'
+        : 'PAID'
+      : undefined;
+  return {
+    recordType,
+    externalId: requireIdentifier(raw.Id),
+    providerUpdatedAt: optionalDate(metadata?.LastUpdatedTime),
+    normalizedData: compact({
+      name: raw.DocNumber ?? raw.DisplayName ?? raw.Name,
+      status:
+        raw.Active === undefined
+          ? (raw.POStatus ?? raw.status ?? paymentStatus)
+          : raw.Active
+            ? 'ACTIVE'
+            : 'DISABLED',
+      vendor: referenceName(raw.VendorRef),
+      currency: referenceValue(raw.CurrencyRef),
+      total: raw.TotalAmt,
+      outstanding: raw.Balance,
+      date: raw.TxnDate,
+      dueDate: raw.DueDate,
+      source: raw.DocNumber ?? raw.PrivateNote,
+      paymentStatus,
+      lineIds: lineIdentifiers(raw.Line),
+      taxCodes: quickBooksTaxCodes(raw.Line),
+    }),
+    rawData: raw,
+  };
+}
+
+function normalizeXero(
+  recordType: AccountingRecordType,
+  raw: Record<string, unknown>,
+): ImportedAccountingRecord {
+  const contact = optionalObject(raw.Contact);
+  const lineItems = Array.isArray(raw.LineItems) ? raw.LineItems : [];
+  const name =
+    raw.InvoiceNumber ??
+    raw.PurchaseOrderNumber ??
+    raw.ReceiptNumber ??
+    raw.Name;
+  const paymentStatus =
+    raw.AmountDue === undefined
+      ? undefined
+      : Number(raw.AmountDue) > 0
+        ? 'UNPAID'
+        : 'PAID';
+  return {
+    recordType,
+    externalId: requireIdentifier(
+      raw.InvoiceID ?? raw.PurchaseOrderID ?? raw.ReceiptID ?? raw.ContactID,
+    ),
+    providerUpdatedAt:
+      xeroDate(raw.UpdatedDateUTC) ?? optionalDate(raw.UpdatedDateUTCString),
+    normalizedData: compact({
+      name,
+      status: raw.Status ?? raw.ContactStatus,
+      vendor: contact?.Name ?? raw.Name,
+      currency: raw.CurrencyCode,
+      total: raw.Total,
+      outstanding: raw.AmountDue,
+      date: raw.Date,
+      dueDate: raw.DueDate,
+      source: raw.Reference ?? name,
+      paymentStatus,
+      lineIds: lineIdentifiers(lineItems),
+      taxCodes: lineItems
+        .map((item) =>
+          item && typeof item === 'object'
+            ? (item as Record<string, unknown>).TaxType
+            : undefined,
+        )
+        .filter((value): value is string => typeof value === 'string'),
+    }),
+    rawData: raw,
+  };
+}
+
 function normalizeOdoo(
   recordType: AccountingRecordType,
   raw: Record<string, unknown>,
@@ -327,7 +629,7 @@ function normalizeErpNext(
 }
 
 function odooHeaders(config: AccountingProviderConfig): Record<string, string> {
-  const credentials = config.credentials;
+  const credentials = config.credentials as OdooCredentials;
   return compactHeaders({
     Authorization: `bearer ${credentials.apiKey}`,
     'Content-Type': 'application/json',
@@ -345,6 +647,93 @@ function erpNextHeaders(
   };
 }
 
+function quickBooksHeaders(
+  config: AccountingProviderConfig,
+): Record<string, string> {
+  const credentials = config.credentials as QuickBooksCredentials;
+  return {
+    Authorization: `Bearer ${requireTextValue(credentials.accessToken, 'QuickBooks access token')}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+}
+
+function xeroHeaders(config: AccountingProviderConfig): Record<string, string> {
+  const credentials = config.credentials as XeroCredentials;
+  return {
+    Authorization: `Bearer ${requireTextValue(credentials.accessToken, 'Xero access token')}`,
+    Accept: 'application/json',
+    'xero-tenant-id': credentials.tenantId,
+    'Content-Type': 'application/json',
+  };
+}
+
+async function writeQuickBooksSettlementNote(
+  config: AccountingProviderConfig,
+  externalBillId: string,
+  note: string,
+  request: Request,
+): Promise<string> {
+  const credentials = config.credentials as QuickBooksCredentials;
+  const billUrl = `${config.baseUrl}/v3/company/${encodeURIComponent(credentials.realmId)}/bill/${encodeURIComponent(externalBillId)}`;
+  const response = await jsonRequest(request, billUrl, {
+    method: 'GET',
+    headers: quickBooksHeaders(config),
+  });
+  const bill = requireObject(
+    requireObject(response, 'QuickBooks bill response').Bill,
+    'QuickBooks bill',
+  );
+  const existing =
+    typeof bill.PrivateNote === 'string' ? bill.PrivateNote.trim() : '';
+  const marker = note.trim();
+  if (existing.includes(marker))
+    return `bill:${requireIdentifier(bill.Id ?? externalBillId)}`;
+  const privateNote = existing ? `${existing}\n${note}` : note;
+  if (privateNote.length > 4_000)
+    throw new Error('QuickBooks bill private note is full');
+  const updated = await jsonRequest(
+    request,
+    `${config.baseUrl}/v3/company/${encodeURIComponent(credentials.realmId)}/bill?operation=update`,
+    {
+      method: 'POST',
+      headers: quickBooksHeaders(config),
+      body: JSON.stringify({
+        Id: requireIdentifier(bill.Id ?? externalBillId),
+        SyncToken: requireIdentifier(bill.SyncToken),
+        sparse: true,
+        PrivateNote: privateNote,
+      }),
+    },
+  );
+  const result = requireObject(
+    requireObject(updated, 'QuickBooks bill update response').Bill,
+    'QuickBooks bill update',
+  );
+  return `bill:${requireIdentifier(result.Id ?? externalBillId)}`;
+}
+
+async function writeXeroSettlementNote(
+  config: AccountingProviderConfig,
+  externalBillId: string,
+  note: string,
+  request: Request,
+): Promise<string> {
+  await jsonRequest(
+    request,
+    `${config.baseUrl}/api.xro/2.0/Invoices/${encodeURIComponent(externalBillId)}/History`,
+    {
+      method: 'PUT',
+      headers: {
+        ...xeroHeaders(config),
+        'Idempotency-Key': createHash('sha256').update(note).digest('hex'),
+      },
+      body: JSON.stringify({ HistoryRecords: [{ Details: note }] }),
+    },
+  );
+  return `invoice:${externalBillId}`;
+}
+
 async function jsonRequest(
   request: Request,
   url: string,
@@ -354,9 +743,12 @@ async function jsonRequest(
     ...init,
     signal: AbortSignal.timeout(15_000),
   });
-  const body = (await response.json()) as unknown;
+  if (response.status === 304 || response.status === 204) return null;
+  const body = (await response.json().catch(() => null)) as unknown;
   if (!response.ok)
     throw new Error(`Accounting provider returned HTTP ${response.status}`);
+  if (body === null)
+    throw new Error('Accounting provider returned invalid JSON');
   return body;
 }
 
@@ -378,13 +770,79 @@ function requireIdentifier(value: unknown): string {
 }
 
 function optionalDate(value: unknown): string | null {
-  if (typeof value !== 'string' || value === '') return null;
-  const date = new Date(
-    value.endsWith('Z') ? value : `${value.replace(' ', 'T')}Z`,
-  );
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const text = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)
+    ? `${value.replace(' ', 'T')}Z`
+    : value;
+  const date = new Date(text);
   if (Number.isNaN(date.getTime()))
     throw new Error('Accounting record modified date is invalid');
   return date.toISOString();
+}
+
+function xeroDate(value: unknown): string | null {
+  if (typeof value === 'number') return new Date(value).toISOString();
+  if (typeof value !== 'string') return null;
+  const match = value.match(/^\/Date\((-?\d+)(?:[+-]\d{4})?\)\/$/);
+  if (match) return new Date(Number(match[1])).toISOString();
+  return optionalDate(value);
+}
+
+function optionalObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function referenceName(value: unknown): unknown {
+  const reference = optionalObject(value);
+  return reference?.name ?? reference?.value;
+}
+
+function referenceValue(value: unknown): unknown {
+  return optionalObject(value)?.value;
+}
+
+function lineIdentifiers(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => {
+      const line = optionalObject(item);
+      const id = line?.Id ?? line?.LineItemID;
+      return typeof id === 'string' || typeof id === 'number'
+        ? String(id)
+        : null;
+    })
+    .filter((id): id is string => id !== null);
+}
+
+function quickBooksTaxCodes(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const codes: string[] = [];
+  for (const item of value) {
+    const line = optionalObject(item);
+    const references = [
+      line?.TaxCodeRef,
+      optionalObject(line?.SalesItemLineDetail)?.TaxCodeRef,
+      optionalObject(line?.ItemBasedExpenseLineDetail)?.TaxCodeRef,
+      optionalObject(line?.AccountBasedExpenseLineDetail)?.TaxCodeRef,
+    ];
+    for (const reference of references) {
+      const code = optionalObject(reference)?.value;
+      if (typeof code === 'string') codes.push(code);
+    }
+  }
+  return [...new Set(codes)];
+}
+
+function quickBooksDate(value: Date): string {
+  return value.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function requireTextValue(value: unknown, name: string): string {
+  if (typeof value !== 'string' || value.trim() === '')
+    throw new Error(`${name} is missing`);
+  return value;
 }
 
 function manyToOneName(value: unknown): unknown {

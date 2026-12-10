@@ -9,12 +9,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   AccountingProvider,
   AccountingProviderConfig,
+  AccountingProviderCredentials,
   AccountingRecordType,
-  ErpNextCredentials,
   fetchAccountingRecords,
   ImportedAccountingRecord,
-  OdooCredentials,
+  QUICKBOOKS_BASE_URL,
+  QUICKBOOKS_SANDBOX_BASE_URL,
+  QuickBooksCredentials,
+  refreshAccountingCredentials,
   writeSettlementNote,
+  XERO_BASE_URL,
+  XeroCredentials,
 } from './accounting-provider';
 import {
   decryptConnectorCredentials,
@@ -29,9 +34,17 @@ import { TenantContext } from '../../core/database/tenant-context';
 export interface CreateAccountingConnectorRequest {
   provider: AccountingProvider;
   label: string;
-  baseUrl: string;
+  baseUrl?: string;
   databaseName?: string;
-  credentials: { apiKey?: string; apiSecret?: string };
+  credentials: {
+    apiKey?: string;
+    apiSecret?: string;
+    clientId?: string;
+    clientSecret?: string;
+    refreshToken?: string;
+    realmId?: string;
+    tenantId?: string;
+  };
 }
 
 export interface AccountingConnectorResponse {
@@ -112,7 +125,7 @@ export class AccountingConnectorService {
     const id = randomUUID();
     const provider = requireProvider(input.provider);
     const label = requireText(input.label, 'label');
-    const baseUrl = normalizeBaseUrl(input.baseUrl);
+    const baseUrl = connectorBaseUrl(provider, input.baseUrl);
     const databaseName =
       provider === 'ODOO' ? optionalText(input.databaseName) : null;
     const credentials = validateCredentials(provider, input.credentials);
@@ -238,10 +251,12 @@ export class AccountingConnectorService {
         return requireRow(result.rows[0], 'connector');
       },
     );
-    const records = await fetchAccountingRecords(
-      providerConfig(connector),
-      null,
+    const config = await this.prepareProviderConfig(connector, (credentials) =>
+      this.database.withTenant(context, (database) =>
+        saveConnectorCredentials(database, connector, credentials),
+      ),
     );
+    const records = await fetchAccountingRecords(config, null);
     const recordsByType: Record<string, number> = {};
     for (const record of records)
       recordsByType[record.recordType] =
@@ -397,7 +412,9 @@ export class AccountingConnectorService {
       event.aggregate_id,
     );
     if (connector.status === 'DISABLED') return;
-    const config = providerConfig(connector);
+    const config = await this.prepareProviderConfig(connector, (credentials) =>
+      this.saveWorkerCredentials(connector, credentials),
+    );
     const records = await fetchAccountingRecords(config, connector.sync_cursor);
     await this.database.withWorker(async (database) => {
       for (const record of records)
@@ -437,8 +454,11 @@ export class AccountingConnectorService {
       );
       return requireRow(result.rows[0], 'eligible writeback');
     });
+    const config = await this.prepareProviderConfig(row, (credentials) =>
+      this.saveWorkerCredentials(row, credentials),
+    );
     const reference = await writeSettlementNote(
-      providerConfig(row),
+      config,
       row.external_bill_id,
       `OPES payment ${row.payment_execution_id} settled on-chain in transaction ${row.transaction_hash}.`,
     );
@@ -450,6 +470,26 @@ export class AccountingConnectorService {
          WHERE organization_id=$1 AND id=$2`,
         [row.organization_id, row.writeback_id, reference],
       ),
+    );
+  }
+
+  private async prepareProviderConfig(
+    connector: ConnectorRow,
+    persist: (credentials: AccountingProviderCredentials) => Promise<unknown>,
+  ): Promise<AccountingProviderConfig> {
+    const refreshed = await refreshAccountingCredentials(
+      providerConfig(connector),
+    );
+    if (refreshed.refreshed) await persist(refreshed.config.credentials);
+    return refreshed.config;
+  }
+
+  private async saveWorkerCredentials(
+    connector: ConnectorRow,
+    credentials: AccountingProviderCredentials,
+  ): Promise<void> {
+    await this.database.withWorker((database) =>
+      saveConnectorCredentials(database, connector, credentials),
     );
   }
 
@@ -612,13 +652,79 @@ function maxModifiedAt(
 function validateCredentials(
   provider: AccountingProvider,
   input: CreateAccountingConnectorRequest['credentials'],
-): OdooCredentials | ErpNextCredentials {
-  const apiKey = requireText(input?.apiKey, 'credentials.apiKey');
-  if (provider === 'ODOO') return { apiKey };
+): AccountingProviderCredentials {
+  if (provider === 'ODOO')
+    return { apiKey: requireText(input?.apiKey, 'credentials.apiKey') };
+  if (provider === 'ERPNEXT')
+    return {
+      apiKey: requireText(input?.apiKey, 'credentials.apiKey'),
+      apiSecret: requireText(input?.apiSecret, 'credentials.apiSecret'),
+    };
+  if (provider === 'QUICKBOOKS')
+    return {
+      clientId: requireText(input?.clientId, 'credentials.clientId'),
+      clientSecret: requireText(
+        input?.clientSecret,
+        'credentials.clientSecret',
+      ),
+      refreshToken: requireText(
+        input?.refreshToken,
+        'credentials.refreshToken',
+      ),
+      realmId: requireText(input?.realmId, 'credentials.realmId'),
+    } satisfies QuickBooksCredentials;
   return {
-    apiKey,
-    apiSecret: requireText(input?.apiSecret, 'credentials.apiSecret'),
-  };
+    clientId: requireText(input?.clientId, 'credentials.clientId'),
+    clientSecret: requireText(input?.clientSecret, 'credentials.clientSecret'),
+    refreshToken: requireText(input?.refreshToken, 'credentials.refreshToken'),
+    tenantId: requireText(input?.tenantId, 'credentials.tenantId'),
+  } satisfies XeroCredentials;
+}
+
+function connectorBaseUrl(
+  provider: AccountingProvider,
+  value: string | undefined,
+): string {
+  if (provider === 'QUICKBOOKS') {
+    const candidate = optionalText(value) ?? QUICKBOOKS_BASE_URL;
+    const normalized = normalizeBaseUrl(candidate);
+    if (
+      normalized !== QUICKBOOKS_BASE_URL &&
+      normalized !== QUICKBOOKS_SANDBOX_BASE_URL
+    )
+      throw new BadRequestException(
+        'QuickBooks baseUrl must use the production or sandbox API host',
+      );
+    return normalized;
+  }
+  if (provider === 'XERO') {
+    const normalized = normalizeBaseUrl(optionalText(value) ?? XERO_BASE_URL);
+    if (normalized !== XERO_BASE_URL)
+      throw new BadRequestException('Xero baseUrl must use api.xero.com');
+    return normalized;
+  }
+  return normalizeBaseUrl(requireText(value, 'baseUrl'));
+}
+
+function saveConnectorCredentials(
+  database: TenantDatabase,
+  connector: ConnectorRow,
+  credentials: AccountingProviderCredentials,
+): Promise<unknown> {
+  return database.query(
+    `UPDATE opes.accounting_connector_bindings
+     SET encrypted_credentials=$3,updated_at=now()
+     WHERE organization_id=$1 AND id=$2`,
+    [
+      connector.organization_id,
+      connector.id,
+      encryptConnectorCredentials(
+        connector.organization_id,
+        connector.id,
+        credentials,
+      ),
+    ],
+  );
 }
 
 function normalizeBaseUrl(value: string): string {
@@ -641,8 +747,15 @@ function normalizeBaseUrl(value: string): string {
 }
 
 function requireProvider(value: string): AccountingProvider {
-  if (value !== 'ODOO' && value !== 'ERPNEXT') {
-    throw new BadRequestException('provider must be ODOO or ERPNEXT');
+  if (
+    value !== 'ODOO' &&
+    value !== 'ERPNEXT' &&
+    value !== 'QUICKBOOKS' &&
+    value !== 'XERO'
+  ) {
+    throw new BadRequestException(
+      'provider must be ODOO, ERPNEXT, QUICKBOOKS, or XERO',
+    );
   }
   return value;
 }
