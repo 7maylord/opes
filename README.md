@@ -24,7 +24,7 @@ The model handles judgment-heavy work such as document extraction and advisory r
 - Receive invoice email and attachments through a workspace inbox backed by signed Resend webhooks.
 - Give each vendor a scoped portal to submit or correct evidence, track invoices, request payout-address re-verification, and download confirmed payment advice.
 - Watch an object-storage folder for new financial evidence.
-- Import suppliers, purchase orders, receipts, and vendor bills from **Odoo 19 JSON-2** or **ERPNext REST**.
+- Import suppliers, purchase orders, receipts, and vendor bills from **QuickBooks Online**, **Xero**, **Odoo 19 JSON-2**, or **ERPNext REST**.
 - Store immutable document hashes and extraction provenance in private object storage.
 
 ### Evidence before money
@@ -108,7 +108,7 @@ The web application separates the operating surface into focused views:
 - **Agreements** — recurring mandates and milestone escrow from draft through completion.
 - **Treasury & controls** — balances, commitments, forecasts, policy limits, pause controls, vendor authorization, and recovery.
 - **Email inbox** — configured address, forwarding guidance, received messages, attachments, and processing state.
-- **Integrations** — self-service Odoo and ERPNext connection tests, standard evidence mapping, sync status, imported records, audited disconnects, and settlement writeback.
+- **Integrations** — self-service QuickBooks Online, Xero, Odoo, and ERPNext connection tests, standard evidence mapping, sync status, imported records, audited disconnects, and settlement writeback.
 - **API & webhooks** — owner-managed read scopes, one-time secrets, signed event delivery, tests, revocation, and delivery history.
 - **Team** — organization membership and roles.
 
@@ -197,7 +197,7 @@ Full-stack browser tests use `pnpm --dir frontend test:e2e:fullstack`. Some suit
 - **Data:** Railway PostgreSQL attached to both backend services; a private Railway Storage Bucket attached where document jobs need it.
 - **Inbound mail:** one signed Resend `email.received` webhook at `/webhooks/resend/inbound`; workspaces configure addresses under the approved inbound domain.
 
-Exact service variables, least-privilege placement, backups, recovery, Resend, Odoo, and ERPNext setup are in the [backend runbook](backend/RUNBOOK.md).
+Exact service variables, least-privilege placement, backups, recovery, Resend, QuickBooks Online, Xero, Odoo, and ERPNext setup are in the [backend runbook](backend/RUNBOOK.md).
 
 The backend serves interactive API documentation at [`/docs`](https://opes.up.railway.app/docs) and machine-readable OpenAPI JSON at [`/docs/openapi.json`](https://opes.up.railway.app/docs/openapi.json) after this release is deployed.
 

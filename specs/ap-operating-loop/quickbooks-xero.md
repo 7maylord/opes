@@ -1,7 +1,7 @@
 # QuickBooks Online and Xero integration
 
 Priority: P1
-Status: specified; not implemented
+Status: OAuth refresh-token connection, inbound supplier/bill/purchase-order/receipt sync, and settlement note writeback implemented; AP aging, bank reconciliation, retries UI, and month-end export remain
 Related: existing accounting connector framework, ledger, reconciliation
 
 ## Problem

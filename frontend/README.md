@@ -14,7 +14,7 @@ See the [root README](../README.md) for the complete product and architecture.
 - **Agreements:** recurring mandates and milestone escrow lifecycle.
 - **Treasury & controls:** live balances, commitments, forecasts, limits, pause controls, authorization, recovery, and ownership.
 - **Email inbox:** workspace address, Gmail forwarding instructions, messages, attachments, and processing state.
-- **Integrations:** self-service Odoo and ERPNext connection and synchronization status.
+- **Integrations:** self-service QuickBooks Online, Xero, Odoo, and ERPNext connection and synchronization status.
 - **Team:** organization members and roles.
 
 Financial facts shown in the UI come from persisted API state or confirmed chain reads. Failed balance reads are displayed as unavailable rather than as zero.

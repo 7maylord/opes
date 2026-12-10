@@ -77,7 +77,38 @@ For ERPNext, create a Frappe Cloud site, select the ERPNext app, and complete it
 }
 ```
 
-Send either body to `POST /organizations/:organizationId/accounting-connectors` with an owner or manager OPES session token. Connector credentials are encrypted with `OPES_CONNECTOR_ENCRYPTION_KEY`; synchronization runs in `opes-worker`.
+For QuickBooks Online, create an Intuit developer app with the `com.intuit.com/oidc/accounting` scope, complete the OAuth 2.0 authorization-code flow for the target company, and retain the refresh token and realm ID. OPES exchanges the refresh token for short-lived access tokens and persists rotated tokens. The production host is the default; set `baseUrl` to `https://sandbox-quickbooks.api.intuit.com` for a sandbox company.
+
+```json
+{
+  "provider": "QUICKBOOKS",
+  "label": "QuickBooks sandbox",
+  "baseUrl": "https://sandbox-quickbooks.api.intuit.com",
+  "credentials": {
+    "clientId": "<intuit-client-id>",
+    "clientSecret": "<intuit-client-secret>",
+    "refreshToken": "<intuit-refresh-token>",
+    "realmId": "<quickbooks-realm-id>"
+  }
+}
+```
+
+For Xero, create a Xero app with `offline_access`, `accounting.transactions.read`, and `accounting.contacts.read`, complete the OAuth 2.0 authorization-code flow, and retain the tenant ID and refresh token. Xero rotates refresh tokens on use; OPES encrypts and persists the rotated token.
+
+```json
+{
+  "provider": "XERO",
+  "label": "Xero sandbox",
+  "credentials": {
+    "clientId": "<xero-client-id>",
+    "clientSecret": "<xero-client-secret>",
+    "refreshToken": "<xero-refresh-token>",
+    "tenantId": "<xero-tenant-id>"
+  }
+}
+```
+
+Send any body to `POST /organizations/:organizationId/accounting-connectors` with an owner or manager OPES session token. Connector credentials are encrypted with `OPES_CONNECTOR_ENCRYPTION_KEY`; synchronization runs in `opes-worker`.
 
 ## Worker queues and dead letters
 

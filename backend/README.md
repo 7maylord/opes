@@ -8,7 +8,7 @@ See the [root README](../README.md) for the product overview and [RUNBOOK.md](RU
 
 - Exchange Privy access tokens for OPES sessions and resolve organization-scoped roles.
 - Provision one Circle operator wallet and one verified Arc vault/escrow pair per organization.
-- Ingest documents from uploads, Resend inbound email, vendor portals, watched storage, Odoo, and ERPNext.
+- Ingest documents from uploads, Resend inbound email, vendor portals, watched storage, QuickBooks Online, Xero, Odoo, and ERPNext.
 - Store document hashes, model extractions, confirmed facts, procurement evidence, and vendor-address history.
 - Run duplicate checks and deterministic three-way payable matching.
 - Generate advisory agent decisions, then enforce treasury policy independently before execution.
@@ -88,7 +88,7 @@ All tenant routes resolve the bearer session and organization context before tou
 | Identity and tenancy | auth exchange, session, onboarding, organizations, members, invitations |
 | Agent setup | agent state, Circle wallet provisioning, verified Arc resource bindings |
 | Evidence | vendors, payout addresses, uploads, extraction, procurement records, invoice matching |
-| Intake | workspace inbox, Resend webhook, vendor portal, watched bucket, Odoo/ERPNext sync |
+| Intake | workspace inbox, Resend webhook, vendor portal, watched bucket, QuickBooks/Xero/Odoo/ERPNext sync |
 | Decisions | invoice verification, agent recommendation, override, authorization, execution |
 | Agreements | recurring subscriptions/cycles and escrow agreements/milestones |
 | Treasury | position, policy actions, liquidity, reconciliation, owner controls |
@@ -105,6 +105,8 @@ pnpm --dir frontend api:generate
 
 Owners and admins configure connectors through the workspace or `POST /organizations/:organizationId/accounting-connectors`.
 
+- **QuickBooks Online:** OAuth client ID, client secret, refresh token, and realm ID for vendors, purchase orders, and bills.
+- **Xero:** OAuth client ID, client secret, refresh token, and tenant ID for suppliers, purchase orders, receipts, and bills.
 - **Odoo 19:** tenant root URL, database name, and a JSON-2 API key for vendors, purchase orders, receipts, and vendor bills.
 - **ERPNext:** site root URL plus an API key and API secret for Suppliers, Purchase Orders, Purchase Receipts, and Purchase Invoices.
 

@@ -10,7 +10,7 @@ or more agent autonomy.
 | --- | --- | --- | --- |
 | P0 | Payment runs and configurable approval matrix | [payment-runs.md](payment-runs.md) | Lifecycle controls, run hash, rejection, and audit export implemented |
 | P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | Dual control, masked vendor history, cancellation, cooling-off queue, and audit export implemented |
-| P1 | QuickBooks Online and Xero integration | [quickbooks-xero.md](quickbooks-xero.md) | Specified |
+| P1 | QuickBooks Online and Xero integration | [quickbooks-xero.md](quickbooks-xero.md) | Inbound sync and settlement writeback implemented |
 | P2 | Invoice currency, partials, offsets, and terms | [invoice-economics.md](invoice-economics.md) | Specified |
 | P2 | Email, mobile, Slack, and Teams approvals | [out-of-app-approvals.md](out-of-app-approvals.md) | Specified |
 
@@ -55,3 +55,11 @@ destinations and change history, and audit events with an audit export. The full
 scope, including configurable risk tiers, exception approval, and fiat
 bank-account changes, remains in
 [payout-change-dual-control.md](payout-change-dual-control.md).
+
+The current QuickBooks Online and Xero slice includes OAuth refresh-token
+connections with encrypted rotating tokens, incremental inbound sync for
+suppliers, purchase orders, receipts, and bills, provider-specific record
+versions, and settlement note writeback. The full scope, including AP aging,
+bank statement import and matching, failed-writeback retry UI, duplicate
+resolution, and month-end export, remains in
+[quickbooks-xero.md](quickbooks-xero.md).
