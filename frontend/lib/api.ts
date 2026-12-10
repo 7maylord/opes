@@ -352,7 +352,7 @@ export function disableWebhookEndpoint(token:string,organizationId:string,id:str
 export function testWebhookEndpoint(token:string,organizationId:string,id:string){return request<{queued:true}>(`${developerPath(organizationId)}/webhooks/${encodeURIComponent(id)}/test`,token,{method:"POST"});}
 export function listWebhookDeliveries(token:string,organizationId:string){return request<WebhookDeliveryResponse[]>(`${developerPath(organizationId)}/webhook-deliveries`,token);}
 
-export type AccountingProvider = "ODOO" | "ERPNEXT";
+export type AccountingProvider = "ODOO" | "ERPNEXT" | "QUICKBOOKS" | "XERO";
 
 export interface AccountingConnectorResponse {
   id: string;
@@ -389,9 +389,17 @@ export function createAccountingConnector(
   input: {
     provider: AccountingProvider;
     label: string;
-    baseUrl: string;
+    baseUrl?: string;
     databaseName?: string;
-    credentials: { apiKey: string; apiSecret?: string };
+    credentials: {
+      apiKey?: string;
+      apiSecret?: string;
+      clientId?: string;
+      clientSecret?: string;
+      refreshToken?: string;
+      realmId?: string;
+      tenantId?: string;
+    };
   },
 ) {
   return request<AccountingConnectorResponse>(
