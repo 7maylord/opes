@@ -10,7 +10,6 @@ or more agent autonomy.
 | --- | --- | --- | --- |
 | P0 | Payment runs and configurable approval matrix | [payment-runs.md](payment-runs.md) | Lifecycle controls, run hash, rejection, and audit export implemented |
 | P0 | Dual control for vendor payout-detail changes | [payout-change-dual-control.md](payout-change-dual-control.md) | Dual control, masked vendor history, cancellation, cooling-off queue, and audit export implemented |
-| P1 | Fiat payout and off-ramp | [fiat-payout-off-ramp.md](fiat-payout-off-ramp.md) | Specified |
 | P1 | QuickBooks Online and Xero integration | [quickbooks-xero.md](quickbooks-xero.md) | Specified |
 | P2 | Invoice currency, partials, offsets, and terms | [invoice-economics.md](invoice-economics.md) | Specified |
 | P2 | Email, mobile, Slack, and Teams approvals | [out-of-app-approvals.md](out-of-app-approvals.md) | Specified |
@@ -22,9 +21,9 @@ cash and exceptions, approve the batch, fund and execute it, retry failures,
 send remittance advice, reconcile, and close the books.
 
 Payment runs and payout-change controls come first because they make OPES usable
-and defensible for daily finance work. Fiat payout and accounting sync remove the
-two largest adoption blockers outside crypto-native vendors. Invoice economics
-and out-of-app approvals improve real invoice terms and keep approvals moving.
+and defensible for daily finance work. Accounting sync removes a major adoption
+blocker outside crypto-native vendors. Invoice economics and out-of-app approvals
+improve real invoice terms and keep approvals moving.
 
 ## Cross-cutting invariants
 

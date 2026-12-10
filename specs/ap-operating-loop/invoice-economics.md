@@ -34,8 +34,8 @@ Extend payable obligations with:
 - paid, credited, and remaining amounts;
 - status transitions for partially paid and closed obligations.
 
-Add allocation records linking a payment execution or fiat payout to one or more
-obligations, with amount, currency, FX snapshot, and discount/credit applied.
+Add allocation records linking a payment execution to one or more obligations,
+with amount, currency, FX snapshot, and discount/credit applied.
 
 Add credit-note applications with explicit target invoice and remaining balance.
 

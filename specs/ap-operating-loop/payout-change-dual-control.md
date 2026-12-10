@@ -123,11 +123,7 @@ the single-user verification path.
 - Tenant APIs live under
   `/organizations/:organizationId/payout-change-requests`.
 
-Still open: fiat bank-account changes.
-
 ## Open questions
 
-- Whether bank-account changes for fiat payouts use the same aggregate or a
-  provider-specific extension.
 - Whether high-risk vendors require a third approver or a second verification
   channel.
