@@ -74,7 +74,7 @@ function runRow(overrides: Record<string, unknown> = {}) {
     approval_rule_id: null,
     approval_stages: [],
     current_approval_stage: 1,
-    approval_expires_at: new Date('2026-12-10T10:00:00Z'),
+    approval_expires_at: new Date(Date.now() + 86_400_000),
     prepared_by_membership_id: context.membershipId,
     submitted_at: null,
     approved_at: null,
