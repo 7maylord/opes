@@ -376,6 +376,34 @@ export interface AccountingRecordResponse {
   fetchedAt: string;
 }
 
+export interface AccountingWritebackAttemptResponse {
+  attemptNumber: number;
+  status: string;
+  idempotencyKey: string;
+  providerReference: string | null;
+  failureReason: string | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface AccountingWritebackResponse {
+  id: string;
+  connectorId: string;
+  paymentExecutionId: string;
+  externalBillId: string;
+  status: string;
+  providerReference: string | null;
+  failureReason: string | null;
+  attemptCount: number;
+  lastAttemptAt: string | null;
+  duplicate: boolean;
+  duplicateResolvedAt: string | null;
+  duplicateResolutionNote: string | null;
+  createdAt: string;
+  completedAt: string | null;
+  attempts: AccountingWritebackAttemptResponse[];
+}
+
 export function listAccountingConnectors(token: string, organizationId: string) {
   return request<AccountingConnectorResponse[]>(
     `/organizations/${encodeURIComponent(organizationId)}/accounting-connectors`,
@@ -431,6 +459,29 @@ export function listAccountingRecords(token: string, organizationId: string, con
   return request<AccountingRecordResponse[]>(
     `/organizations/${encodeURIComponent(organizationId)}/accounting-connectors/${encodeURIComponent(connectorId)}/records`,
     token,
+  );
+}
+
+export function listAccountingWritebacks(token: string, organizationId: string, connectorId: string) {
+  return request<AccountingWritebackResponse[]>(
+    `/organizations/${encodeURIComponent(organizationId)}/accounting-connectors/${encodeURIComponent(connectorId)}/writebacks`,
+    token,
+  );
+}
+
+export function retryAccountingWriteback(token: string, organizationId: string, connectorId: string, writebackId: string) {
+  return request<{ id: string; status: string }>(
+    `/organizations/${encodeURIComponent(organizationId)}/accounting-connectors/${encodeURIComponent(connectorId)}/writebacks/${encodeURIComponent(writebackId)}/retry`,
+    token,
+    { method: "POST" },
+  );
+}
+
+export function resolveAccountingWritebackDuplicate(token: string, organizationId: string, connectorId: string, writebackId: string, resolutionNote: string) {
+  return request<{ externalBillId: string; resolved: number }>(
+    `/organizations/${encodeURIComponent(organizationId)}/accounting-connectors/${encodeURIComponent(connectorId)}/writebacks/${encodeURIComponent(writebackId)}/resolve-duplicate`,
+    token,
+    { method: "POST", body: JSON.stringify({ resolutionNote }) },
   );
 }
 

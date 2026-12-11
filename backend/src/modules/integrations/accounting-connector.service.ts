@@ -74,6 +74,38 @@ export interface RequestSettlementWritebackRequest {
   externalBillId: string;
 }
 
+export interface ResolveWritebackDuplicateRequest {
+  resolutionNote: string;
+}
+
+export interface AccountingWritebackAttemptResponse {
+  attemptNumber: number;
+  status: string;
+  idempotencyKey: string;
+  providerReference: string | null;
+  failureReason: string | null;
+  startedAt: Date;
+  completedAt: Date | null;
+}
+
+export interface AccountingWritebackResponse {
+  id: string;
+  connectorId: string;
+  paymentExecutionId: string;
+  externalBillId: string;
+  status: string;
+  providerReference: string | null;
+  failureReason: string | null;
+  attemptCount: number;
+  lastAttemptAt: Date | null;
+  duplicate: boolean;
+  duplicateResolvedAt: Date | null;
+  duplicateResolutionNote: string | null;
+  createdAt: Date;
+  completedAt: Date | null;
+  attempts: AccountingWritebackAttemptResponse[];
+}
+
 interface ConnectorRow {
   id: string;
   organization_id: string;
@@ -106,11 +138,40 @@ interface OutboxRow {
   payload: { attempts?: number };
 }
 
-interface WritebackRow extends ConnectorRow {
+interface WritebackWorkerRow extends ConnectorRow {
   writeback_id: string;
   payment_execution_id: string;
   external_bill_id: string;
   transaction_hash: string;
+  attempt_count: number;
+}
+
+interface WritebackAttemptRow {
+  writeback_id: string;
+  attempt_number: number;
+  status: string;
+  idempotency_key: string;
+  provider_reference: string | null;
+  failure_reason: string | null;
+  started_at: Date;
+  completed_at: Date | null;
+}
+
+interface WritebackListRow {
+  id: string;
+  connector_id: string;
+  payment_execution_id: string;
+  external_bill_id: string;
+  status: string;
+  provider_reference: string | null;
+  failure_reason: string | null;
+  attempt_count: number;
+  last_attempt_at: Date | null;
+  duplicate_resolved_at: Date | null;
+  duplicate_resolution_note: string | null;
+  created_at: Date;
+  completed_at: Date | null;
+  completed_duplicates: number;
 }
 
 @Injectable()
@@ -370,6 +431,176 @@ export class AccountingConnectorService {
     });
   }
 
+  async listWritebacks(
+    context: TenantContext,
+    connectorId: string,
+  ): Promise<AccountingWritebackResponse[]> {
+    return this.database.withTenant(context, async (database) => {
+      const writebacks = await database.query<WritebackListRow>(
+        `SELECT writeback.id,writeback.connector_id,writeback.payment_execution_id,
+           writeback.external_bill_id,writeback.status,writeback.provider_reference,
+           writeback.failure_reason,writeback.attempt_count,writeback.last_attempt_at,
+           writeback.duplicate_resolved_at,writeback.duplicate_resolution_note,
+           writeback.created_at,writeback.completed_at,
+           (SELECT count(*)::int
+              FROM opes.accounting_settlement_writebacks peer
+             WHERE peer.organization_id=writeback.organization_id
+               AND peer.connector_id=writeback.connector_id
+               AND peer.external_bill_id=writeback.external_bill_id
+               AND peer.status='COMPLETED') AS completed_duplicates
+         FROM opes.accounting_settlement_writebacks writeback
+         WHERE writeback.organization_id=$1 AND writeback.connector_id=$2
+         ORDER BY writeback.created_at DESC
+         LIMIT 50`,
+        [context.organizationId, connectorId],
+      );
+      if (writebacks.rows.length === 0) return [];
+      const attempts = await database.query<WritebackAttemptRow>(
+        `SELECT writeback_id,attempt_number,status,idempotency_key,
+           provider_reference,failure_reason,started_at,completed_at
+         FROM opes.accounting_settlement_writeback_attempts
+         WHERE organization_id=$1 AND writeback_id = ANY($2::uuid[])
+         ORDER BY attempt_number DESC`,
+        [context.organizationId, writebacks.rows.map((row) => row.id)],
+      );
+      const attemptsByWriteback = new Map<
+        string,
+        AccountingWritebackAttemptResponse[]
+      >();
+      for (const attempt of attempts.rows) {
+        const items = attemptsByWriteback.get(attempt.writeback_id) ?? [];
+        items.push(mapWritebackAttempt(attempt));
+        attemptsByWriteback.set(attempt.writeback_id, items);
+      }
+      return writebacks.rows.map((row) =>
+        mapWriteback(row, attemptsByWriteback.get(row.id) ?? []),
+      );
+    });
+  }
+
+  async retryWriteback(
+    context: TenantContext,
+    connectorId: string,
+    writebackId: string,
+  ): Promise<{ id: string; status: string }> {
+    requireManager(context);
+    const id = requireUuid(writebackId, 'writebackId');
+    return this.database.withTenant(context, async (database) => {
+      const existing = await database.query<{ id: string; status: string }>(
+        `SELECT writeback.id,writeback.status
+         FROM opes.accounting_settlement_writebacks writeback
+         JOIN opes.accounting_connector_bindings connector
+           ON connector.organization_id=writeback.organization_id
+          AND connector.id=writeback.connector_id
+         WHERE writeback.organization_id=$1 AND writeback.connector_id=$2
+           AND writeback.id=$3 AND connector.status <> 'DISABLED'
+         FOR UPDATE OF writeback`,
+        [context.organizationId, connectorId, id],
+      );
+      const row = requireRow(existing.rows[0], 'writeback');
+      if (row.status !== 'FAILED')
+        throw new ConflictException('Only failed writebacks can be retried');
+      await database.query(
+        `UPDATE opes.accounting_settlement_writebacks
+         SET status='PENDING',failure_reason=NULL,updated_at=now()
+         WHERE organization_id=$1 AND id=$2`,
+        [context.organizationId, row.id],
+      );
+      await enqueue(
+        database,
+        context.organizationId,
+        row.id,
+        'accounting.settlement.writeback',
+        'ACCOUNTING_WRITEBACK',
+      );
+      await database.query(
+        `INSERT INTO opes.audit_events (
+           organization_id,actor_user_id,actor_membership_id,event_type,
+           subject_type,subject_id,payload
+         ) VALUES ($1,$2,$3,'ACCOUNTING_WRITEBACK_RETRIED','ACCOUNTING_WRITEBACK',$4,'{}')`,
+        [context.organizationId, context.userId, context.membershipId, row.id],
+      );
+      return { id: row.id, status: 'PENDING' };
+    });
+  }
+
+  async resolveWritebackDuplicate(
+    context: TenantContext,
+    connectorId: string,
+    writebackId: string,
+    input: ResolveWritebackDuplicateRequest,
+  ): Promise<{ externalBillId: string; resolved: number }> {
+    requireManager(context);
+    const id = requireUuid(writebackId, 'writebackId');
+    const resolutionNote = requireText(input?.resolutionNote, 'resolutionNote');
+    if (resolutionNote.length < 3 || resolutionNote.length > 500)
+      throw new BadRequestException(
+        'resolutionNote must be between 3 and 500 characters',
+      );
+    return this.database.withTenant(context, async (database) => {
+      const target = await database.query<{
+        external_bill_id: string;
+        status: string;
+      }>(
+        `SELECT external_bill_id,status
+         FROM opes.accounting_settlement_writebacks
+         WHERE organization_id=$1 AND connector_id=$2 AND id=$3
+         FOR UPDATE`,
+        [context.organizationId, connectorId, id],
+      );
+      const row = requireRow(target.rows[0], 'writeback');
+      if (row.status !== 'COMPLETED')
+        throw new ConflictException(
+          'Only completed writebacks can be reviewed as duplicates',
+        );
+      const peers = await database.query<{ total: number }>(
+        `SELECT count(*)::int AS total
+         FROM opes.accounting_settlement_writebacks
+         WHERE organization_id=$1 AND connector_id=$2
+           AND external_bill_id=$3 AND status='COMPLETED'`,
+        [context.organizationId, connectorId, row.external_bill_id],
+      );
+      if (Number(peers.rows[0]?.total ?? 0) < 2)
+        throw new ConflictException('No duplicate writeback was found');
+      const updated = await database.query<{ id: string }>(
+        `UPDATE opes.accounting_settlement_writebacks
+         SET duplicate_resolved_at=now(),duplicate_resolution_note=$4,
+             updated_at=now()
+         WHERE organization_id=$1 AND connector_id=$2
+           AND external_bill_id=$3 AND status='COMPLETED'
+         RETURNING id`,
+        [
+          context.organizationId,
+          connectorId,
+          row.external_bill_id,
+          resolutionNote,
+        ],
+      );
+      await database.query(
+        `INSERT INTO opes.audit_events (
+           organization_id,actor_user_id,actor_membership_id,event_type,
+           subject_type,subject_id,payload
+         ) VALUES ($1,$2,$3,'ACCOUNTING_WRITEBACK_DUPLICATE_RESOLVED',
+           'ACCOUNTING_WRITEBACK',$4,$5::jsonb)`,
+        [
+          context.organizationId,
+          context.userId,
+          context.membershipId,
+          id,
+          JSON.stringify({
+            externalBillId: row.external_bill_id,
+            resolutionNote,
+            resolved: updated.rows.length,
+          }),
+        ],
+      );
+      return {
+        externalBillId: row.external_bill_id,
+        resolved: updated.rows.length,
+      };
+    });
+  }
+
   async processDue(limit = 10): Promise<number> {
     let processed = 0;
     while (processed < limit) {
@@ -431,9 +662,10 @@ export class AccountingConnectorService {
 
   private async processWriteback(event: OutboxRow): Promise<void> {
     const row = await this.database.withWorker(async (database) => {
-      const result = await database.query<WritebackRow>(
+      const result = await database.query<WritebackWorkerRow>(
         `UPDATE opes.accounting_settlement_writebacks writeback
-         SET status='PROCESSING',updated_at=now()
+         SET status='PROCESSING',attempt_count=attempt_count+1,
+             last_attempt_at=now(),updated_at=now()
          FROM opes.accounting_connector_bindings connector,
               opes.payment_executions execution
          WHERE writeback.organization_id=$1 AND writeback.id=$2
@@ -449,10 +681,29 @@ export class AccountingConnectorService {
            )
          RETURNING connector.*,writeback.id AS writeback_id,
            writeback.payment_execution_id,writeback.external_bill_id,
-           execution.transaction_hash`,
+           writeback.attempt_count,execution.transaction_hash`,
         [event.organization_id, event.aggregate_id],
       );
-      return requireRow(result.rows[0], 'eligible writeback');
+      const claimed = requireRow(result.rows[0], 'eligible writeback');
+      await database.query(
+        `UPDATE opes.accounting_settlement_writeback_attempts
+         SET status='FAILED',failure_reason='Attempt did not complete',
+             completed_at=now()
+         WHERE organization_id=$1 AND writeback_id=$2 AND status='STARTED'`,
+        [claimed.organization_id, claimed.writeback_id],
+      );
+      await database.query(
+        `INSERT INTO opes.accounting_settlement_writeback_attempts (
+           organization_id,writeback_id,attempt_number,status,idempotency_key
+         ) VALUES ($1,$2,$3,'STARTED',$4)`,
+        [
+          claimed.organization_id,
+          claimed.writeback_id,
+          claimed.attempt_count,
+          writebackIdempotencyKey(claimed.writeback_id),
+        ],
+      );
+      return claimed;
     });
     const config = await this.prepareProviderConfig(row, (credentials) =>
       this.saveWorkerCredentials(row, credentials),
@@ -462,15 +713,22 @@ export class AccountingConnectorService {
       row.external_bill_id,
       `OPES payment ${row.payment_execution_id} settled on-chain in transaction ${row.transaction_hash}.`,
     );
-    await this.database.withWorker((database) =>
-      database.query(
+    await this.database.withWorker(async (database) => {
+      await database.query(
+        `UPDATE opes.accounting_settlement_writeback_attempts
+         SET status='COMPLETED',provider_reference=$3,failure_reason=NULL,
+             completed_at=now()
+         WHERE organization_id=$1 AND writeback_id=$2 AND status='STARTED'`,
+        [row.organization_id, row.writeback_id, reference],
+      );
+      await database.query(
         `UPDATE opes.accounting_settlement_writebacks
          SET status='COMPLETED',provider_reference=$3,failure_reason=NULL,
              completed_at=now(),updated_at=now()
          WHERE organization_id=$1 AND id=$2`,
         [row.organization_id, row.writeback_id, reference],
-      ),
-    );
+      );
+    });
   }
 
   private async prepareProviderConfig(
@@ -540,6 +798,12 @@ export class AccountingConnectorService {
           [event.organization_id, event.aggregate_id, reason],
         );
       } else {
+        await database.query(
+          `UPDATE opes.accounting_settlement_writeback_attempts
+           SET status='FAILED',failure_reason=$3,completed_at=now()
+           WHERE organization_id=$1 AND writeback_id=$2 AND status='STARTED'`,
+          [event.organization_id, event.aggregate_id, reason],
+        );
         await database.query(
           `UPDATE opes.accounting_settlement_writebacks
            SET status=$3,failure_reason=$4,updated_at=now()
@@ -800,6 +1064,50 @@ function mapConnector(row: ConnectorRow): AccountingConnectorResponse {
     lastSyncedAt: row.last_synced_at,
     lastError: row.last_error,
   };
+}
+
+function mapWriteback(
+  row: WritebackListRow,
+  attempts: AccountingWritebackAttemptResponse[],
+): AccountingWritebackResponse {
+  return {
+    id: row.id,
+    connectorId: row.connector_id,
+    paymentExecutionId: row.payment_execution_id,
+    externalBillId: row.external_bill_id,
+    status: row.status,
+    providerReference: row.provider_reference,
+    failureReason: row.failure_reason,
+    attemptCount: row.attempt_count,
+    lastAttemptAt: row.last_attempt_at,
+    duplicate:
+      row.status === 'COMPLETED' &&
+      Number(row.completed_duplicates) > 1 &&
+      row.duplicate_resolved_at === null,
+    duplicateResolvedAt: row.duplicate_resolved_at,
+    duplicateResolutionNote: row.duplicate_resolution_note,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+    attempts,
+  };
+}
+
+function mapWritebackAttempt(
+  row: WritebackAttemptRow,
+): AccountingWritebackAttemptResponse {
+  return {
+    attemptNumber: row.attempt_number,
+    status: row.status,
+    idempotencyKey: row.idempotency_key,
+    providerReference: row.provider_reference,
+    failureReason: row.failure_reason,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+  };
+}
+
+function writebackIdempotencyKey(writebackId: string): string {
+  return `opes-writeback-${writebackId}`;
 }
 
 function stableStringify(value: unknown): string {

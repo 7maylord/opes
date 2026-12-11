@@ -110,6 +110,12 @@ For Xero, create a Xero app with `offline_access`, `accounting.transactions.read
 
 Send any body to `POST /organizations/:organizationId/accounting-connectors` with an owner or manager OPES session token. Connector credentials are encrypted with `OPES_CONNECTOR_ENCRYPTION_KEY`; synchronization runs in `opes-worker`.
 
+## Accounting writeback recovery
+
+The workspace **Writebacks** view lists the latest settlement writebacks for each connector. Each row shows the attempt count, provider reference, failure reason, and per-attempt idempotency key. A dead-lettered writeback can be retried after the provider or credential problem is repaired. Retrying requeues the same writeback record and preserves its attempt history.
+
+A completed bill with more than one completed writeback is flagged as a duplicate. Owners and admins resolve the group with a resolution note, which is stored on the writebacks and emitted as an `ACCOUNTING_WRITEBACK_DUPLICATE_RESOLVED` audit event. Retried writebacks emit `ACCOUNTING_WRITEBACK_RETRIED`. The APIs are `GET /organizations/:organizationId/accounting-connectors/:connectorId/writebacks`, `POST .../writebacks/:writebackId/retry`, and `POST .../writebacks/:writebackId/resolve-duplicate`.
+
 ## Worker queues and dead letters
 
 Workers poll `opes.outbox_events`. A job is recoverable when it is `PENDING`, or when it has been `PROCESSING` for more than five minutes. This protects against worker crashes after claim but before completion.

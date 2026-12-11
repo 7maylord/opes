@@ -24,8 +24,12 @@ function serviceWithQuery(query: TenantDatabase['query']) {
     (_context: TenantContext, work: (database: TenantDatabase) => unknown) =>
       work({ query }),
   );
+  const withWorker = jest.fn((work: (database: TenantDatabase) => unknown) =>
+    work({ query }),
+  );
   return new AccountingConnectorService({
     withTenant,
+    withWorker,
   } as unknown as DatabaseService);
 }
 
@@ -284,5 +288,253 @@ describe('AccountingConnectorService', () => {
         },
       ),
     ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('lists writeback attempts and flags completed duplicates', async () => {
+    const connectorId = '00000000-0000-4000-8000-000000000005';
+    const writebackId = '00000000-0000-4000-8000-000000000006';
+    const query = jest.fn((text: string) => {
+      if (
+        text.includes('FROM opes.accounting_settlement_writebacks writeback') &&
+        text.includes('completed_duplicates')
+      ) {
+        return Promise.resolve({
+          rows: [
+            {
+              id: writebackId,
+              connector_id: connectorId,
+              payment_execution_id: '00000000-0000-4000-8000-000000000007',
+              external_bill_id: 'BILL-1',
+              status: 'COMPLETED',
+              provider_reference: 'bill:1',
+              failure_reason: null,
+              attempt_count: 2,
+              last_attempt_at: new Date('2026-01-02T00:00:00Z'),
+              duplicate_resolved_at: null,
+              duplicate_resolution_note: null,
+              created_at: new Date('2026-01-01T00:00:00Z'),
+              completed_at: new Date('2026-01-02T00:00:00Z'),
+              completed_duplicates: 2,
+            },
+          ],
+          rowCount: 1,
+        });
+      }
+      if (text.includes('FROM opes.accounting_settlement_writeback_attempts')) {
+        return Promise.resolve({
+          rows: [
+            {
+              writeback_id: writebackId,
+              attempt_number: 2,
+              status: 'COMPLETED',
+              idempotency_key: `opes-writeback-${writebackId}`,
+              provider_reference: 'bill:1',
+              failure_reason: null,
+              started_at: new Date('2026-01-02T00:00:00Z'),
+              completed_at: new Date('2026-01-02T00:00:01Z'),
+            },
+            {
+              writeback_id: writebackId,
+              attempt_number: 1,
+              status: 'FAILED',
+              idempotency_key: `opes-writeback-${writebackId}`,
+              provider_reference: null,
+              failure_reason: 'Provider timeout',
+              started_at: new Date('2026-01-01T00:00:00Z'),
+              completed_at: new Date('2026-01-01T00:00:15Z'),
+            },
+          ],
+          rowCount: 2,
+        });
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }) as unknown as TenantDatabase['query'];
+
+    const [writeback] = await serviceWithQuery(query).listWritebacks(
+      context,
+      connectorId,
+    );
+
+    expect(writeback.duplicate).toBe(true);
+    expect(writeback.attemptCount).toBe(2);
+    expect(writeback.attempts).toHaveLength(2);
+    expect(writeback.attempts[0]).toMatchObject({
+      attemptNumber: 2,
+      status: 'COMPLETED',
+      providerReference: 'bill:1',
+    });
+    expect(writeback.attempts[1].failureReason).toBe('Provider timeout');
+  });
+
+  it('requeues a dead-lettered writeback for retry', async () => {
+    const connectorId = '00000000-0000-4000-8000-000000000005';
+    const writebackId = '00000000-0000-4000-8000-000000000006';
+    const queries: Array<{ text: string; values?: readonly unknown[] }> = [];
+    const query = jest.fn((text: string, values?: readonly unknown[]) => {
+      queries.push({ text, values });
+      if (text.includes('SELECT writeback.id,writeback.status')) {
+        return Promise.resolve({
+          rows: [{ id: writebackId, status: 'FAILED' }],
+          rowCount: 1,
+        });
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }) as unknown as TenantDatabase['query'];
+
+    await expect(
+      serviceWithQuery(query).retryWriteback(context, connectorId, writebackId),
+    ).resolves.toEqual({ id: writebackId, status: 'PENDING' });
+    expect(
+      queries.some(
+        (item) =>
+          item.text.includes("SET status='PENDING'") &&
+          item.text.includes('failure_reason=NULL'),
+      ),
+    ).toBe(true);
+    expect(
+      queries.some((item) =>
+        item.text.includes('INSERT INTO opes.outbox_events'),
+      ),
+    ).toBe(true);
+    expect(
+      queries.some((item) =>
+        item.text.includes('ACCOUNTING_WRITEBACK_RETRIED'),
+      ),
+    ).toBe(true);
+  });
+
+  it('resolves a completed duplicate writeback group with an audit note', async () => {
+    const connectorId = '00000000-0000-4000-8000-000000000005';
+    const writebackId = '00000000-0000-4000-8000-000000000006';
+    const queries: Array<{ text: string; values?: readonly unknown[] }> = [];
+    const query = jest.fn((text: string, values?: readonly unknown[]) => {
+      queries.push({ text, values });
+      if (text.includes('SELECT external_bill_id,status')) {
+        return Promise.resolve({
+          rows: [{ external_bill_id: 'BILL-1', status: 'COMPLETED' }],
+          rowCount: 1,
+        });
+      }
+      if (text.includes('SELECT count(*)::int AS total')) {
+        return Promise.resolve({ rows: [{ total: 2 }], rowCount: 1 });
+      }
+      if (text.includes('duplicate_resolution_note=$4')) {
+        return Promise.resolve({
+          rows: [
+            { id: writebackId },
+            { id: '00000000-0000-4000-8000-000000000008' },
+          ],
+          rowCount: 2,
+        });
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }) as unknown as TenantDatabase['query'];
+
+    await expect(
+      serviceWithQuery(query).resolveWritebackDuplicate(
+        context,
+        connectorId,
+        writebackId,
+        { resolutionNote: 'Second payment was approved' },
+      ),
+    ).resolves.toEqual({ externalBillId: 'BILL-1', resolved: 2 });
+    expect(
+      queries.some((item) =>
+        item.text.includes('ACCOUNTING_WRITEBACK_DUPLICATE_RESOLVED'),
+      ),
+    ).toBe(true);
+    expect(
+      String(
+        queries.find((item) =>
+          item.text.includes('ACCOUNTING_WRITEBACK_DUPLICATE_RESOLVED'),
+        )?.values?.[4],
+      ),
+    ).toContain('Second payment was approved');
+  });
+
+  it('records a stable idempotency key for each writeback attempt', async () => {
+    const connectorId = '00000000-0000-4000-8000-000000000005';
+    const writebackId = '00000000-0000-4000-8000-000000000006';
+    const executionId = '00000000-0000-4000-8000-000000000007';
+    const eventId = '00000000-0000-4000-8000-000000000008';
+    const encrypted = encryptConnectorCredentials(
+      context.organizationId,
+      connectorId,
+      { apiKey: 'odoo-key' },
+    );
+    const queries: Array<{ text: string; values?: readonly unknown[] }> = [];
+    const query = jest.fn((text: string, values?: readonly unknown[]) => {
+      queries.push({ text, values });
+      if (text.includes('FOR UPDATE SKIP LOCKED')) {
+        return Promise.resolve({
+          rows: [
+            {
+              id: eventId,
+              organization_id: context.organizationId,
+              aggregate_id: writebackId,
+              event_type: 'accounting.settlement.writeback',
+              payload: { attempts: 0 },
+            },
+          ],
+          rowCount: 1,
+        });
+      }
+      if (
+        text.includes('UPDATE opes.accounting_settlement_writebacks writeback')
+      ) {
+        return Promise.resolve({
+          rows: [
+            {
+              id: connectorId,
+              organization_id: context.organizationId,
+              provider: 'ODOO',
+              label: 'Odoo',
+              base_url: 'https://odoo.example',
+              database_name: null,
+              encrypted_credentials: encrypted,
+              status: 'ACTIVE',
+              sync_cursor: null,
+              last_synced_at: null,
+              last_error: null,
+              writeback_id: writebackId,
+              payment_execution_id: executionId,
+              external_bill_id: '42',
+              transaction_hash: '0xabc',
+              attempt_count: 1,
+            },
+          ],
+          rowCount: 1,
+        });
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }) as unknown as TenantDatabase['query'];
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn(() => Promise.resolve(response({ id: 77 })));
+
+    try {
+      await expect(serviceWithQuery(query).processDue(1)).resolves.toBe(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+
+    const attemptInsert = queries.find((item) =>
+      item.text.includes(
+        'INSERT INTO opes.accounting_settlement_writeback_attempts',
+      ),
+    );
+    expect(attemptInsert?.values).toEqual([
+      context.organizationId,
+      writebackId,
+      1,
+      `opes-writeback-${writebackId}`,
+    ]);
+    expect(
+      queries.some(
+        (item) =>
+          item.text.includes(
+            'UPDATE opes.accounting_settlement_writeback_attempts',
+          ) && item.text.includes("status='COMPLETED'"),
+      ),
+    ).toBe(true);
   });
 });

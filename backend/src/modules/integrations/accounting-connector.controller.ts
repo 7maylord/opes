@@ -12,6 +12,7 @@ import { AccountingConnectorService } from './accounting-connector.service';
 import type {
   CreateAccountingConnectorRequest,
   RequestSettlementWritebackRequest,
+  ResolveWritebackDuplicateRequest,
 } from './accounting-connector.service';
 import { parseBearerToken } from '../../core/auth/auth-header';
 import { resolveCorrelationId } from '../../core/http/correlation-id';
@@ -113,6 +114,51 @@ export class AccountingConnectorController {
     return this.connectors.requestSettlementWriteback(
       await this.context(organizationId, authorization, correlationId),
       connectorId,
+      body,
+    );
+  }
+
+  @Get(':connectorId/writebacks')
+  async writebacks(
+    @Param('organizationId') organizationId: string,
+    @Param('connectorId') connectorId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+  ) {
+    return this.connectors.listWritebacks(
+      await this.context(organizationId, authorization, correlationId),
+      connectorId,
+    );
+  }
+
+  @Post(':connectorId/writebacks/:writebackId/retry')
+  async retryWriteback(
+    @Param('organizationId') organizationId: string,
+    @Param('connectorId') connectorId: string,
+    @Param('writebackId') writebackId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+  ) {
+    return this.connectors.retryWriteback(
+      await this.context(organizationId, authorization, correlationId),
+      connectorId,
+      writebackId,
+    );
+  }
+
+  @Post(':connectorId/writebacks/:writebackId/resolve-duplicate')
+  async resolveWritebackDuplicate(
+    @Param('organizationId') organizationId: string,
+    @Param('connectorId') connectorId: string,
+    @Param('writebackId') writebackId: string,
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-correlation-id') correlationId: string | undefined,
+    @Body() body: ResolveWritebackDuplicateRequest,
+  ) {
+    return this.connectors.resolveWritebackDuplicate(
+      await this.context(organizationId, authorization, correlationId),
+      connectorId,
+      writebackId,
       body,
     );
   }

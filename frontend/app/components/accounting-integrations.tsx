@@ -7,16 +7,22 @@ import {
   disconnectAccountingConnector,
   listAccountingConnectors,
   listAccountingRecords,
+  listAccountingWritebacks,
   requestAccountingSync,
+  resolveAccountingWritebackDuplicate,
+  retryAccountingWriteback,
   testAccountingConnector,
   type AccountingConnectorResponse,
   type AccountingProvider,
   type AccountingRecordResponse,
+  type AccountingWritebackResponse,
 } from "@/lib/api";
 
 export function AccountingIntegrations({ token, organizationId, canManage }: { token: string; organizationId: string; canManage: boolean }) {
   const [connectors, setConnectors] = useState<AccountingConnectorResponse[]>([]);
   const [records, setRecords] = useState<Record<string, AccountingRecordResponse[]>>({});
+  const [writebacks, setWritebacks] = useState<Record<string, AccountingWritebackResponse[]>>({});
+  const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [provider, setProvider] = useState<AccountingProvider>("ERPNEXT");
   const [label, setLabel] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -122,6 +128,52 @@ export function AccountingIntegrations({ token, organizationId, canManage }: { t
     }
   }
 
+  async function inspectWritebacks(connector: AccountingConnectorResponse) {
+    try {
+      setWritebacks((current) => ({ ...current, [connector.id]: [] }));
+      await refreshWritebacks(connector);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to load writebacks");
+    }
+  }
+
+  async function refreshWritebacks(connector: AccountingConnectorResponse) {
+    const items = await listAccountingWritebacks(token, organizationId, connector.id);
+    setWritebacks((current) => ({ ...current, [connector.id]: items }));
+  }
+
+  async function retry(connector: AccountingConnectorResponse, writeback: AccountingWritebackResponse) {
+    setPending(true);
+    try {
+      await retryAccountingWriteback(token, organizationId, connector.id, writeback.id);
+      await refreshWritebacks(connector);
+      toast.success("Writeback retry queued");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to retry writeback");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function resolveDuplicate(connector: AccountingConnectorResponse, writeback: AccountingWritebackResponse) {
+    const note = resolutionNotes[writeback.id]?.trim() ?? "";
+    if (note.length < 3) {
+      toast.error("Add a resolution note of at least 3 characters");
+      return;
+    }
+    setPending(true);
+    try {
+      await resolveAccountingWritebackDuplicate(token, organizationId, connector.id, writeback.id, note);
+      setResolutionNotes((current) => ({ ...current, [writeback.id]: "" }));
+      await refreshWritebacks(connector);
+      toast.success("Duplicate writeback reviewed");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to resolve duplicate writeback");
+    } finally {
+      setPending(false);
+    }
+  }
+
   return (
     <section className="space-y-6" aria-labelledby="integrations-title">
       <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
@@ -149,9 +201,20 @@ export function AccountingIntegrations({ token, organizationId, canManage }: { t
         {connectors.map((connector) => {
           const imported = records[connector.id];
           return <article key={connector.id} className="rounded-2xl border border-slate-200 p-5">
-            <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"><div><div className="flex items-center gap-2"><h4 className="font-semibold">{connector.label}</h4><Status value={!connector.lastSyncedAt && connector.status === "ACTIVE" ? "SYNC_QUEUED" : connector.status} /></div><p className="mt-1 break-all text-sm text-slate-600">{providerLabel(connector.provider)} · {connector.baseUrl}</p><p className="mt-1 text-xs text-slate-500">Last synced: {connector.lastSyncedAt ? new Date(connector.lastSyncedAt).toLocaleString() : "Not yet"}</p></div><div className="flex flex-wrap gap-2"><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => void test(connector)} className="btn-secondary">Test</button><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => void sync(connector)} className="btn-secondary">Sync now</button><button type="button" onClick={() => void inspect(connector)} className="btn-secondary">Mapped records</button><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => confirmDisconnect(connector)} className="btn-secondary text-red-700">Disconnect</button></div></div>
+            <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"><div><div className="flex items-center gap-2"><h4 className="font-semibold">{connector.label}</h4><Status value={!connector.lastSyncedAt && connector.status === "ACTIVE" ? "SYNC_QUEUED" : connector.status} /></div><p className="mt-1 break-all text-sm text-slate-600">{providerLabel(connector.provider)} · {connector.baseUrl}</p><p className="mt-1 text-xs text-slate-500">Last synced: {connector.lastSyncedAt ? new Date(connector.lastSyncedAt).toLocaleString() : "Not yet"}</p></div><div className="flex flex-wrap gap-2"><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => void test(connector)} className="btn-secondary">Test</button><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => void sync(connector)} className="btn-secondary">Sync now</button><button type="button" onClick={() => void inspect(connector)} className="btn-secondary">Mapped records</button><button type="button" onClick={() => void inspectWritebacks(connector)} className="btn-secondary">Writebacks</button><button type="button" disabled={!canManage || pending || connector.status === "DISABLED"} onClick={() => confirmDisconnect(connector)} className="btn-secondary text-red-700">Disconnect</button></div></div>
             {connector.lastError ? <p className="mt-3 text-sm text-red-700">{connector.lastError}</p> : null}
             {imported ? <p className="mt-3 text-sm text-slate-600">{imported.length} current records · {summarize(imported)}</p> : null}
+            {writebacks[connector.id] ? <div className="mt-4 space-y-3 border-t border-slate-200 pt-4">
+              <div className="flex items-center justify-between gap-3"><div><h5 className="font-semibold">Settlement writebacks</h5><p className="text-sm text-slate-500">Retry dead letters or review completed duplicates.</p></div><button type="button" disabled={pending} onClick={() => void inspectWritebacks(connector)} className="btn-secondary">Refresh</button></div>
+              {writebacks[connector.id].length === 0 ? <p className="rounded-xl border border-dashed border-slate-300 p-4 text-sm text-slate-600">No settlement writebacks recorded.</p> : writebacks[connector.id].map((writeback) => <div key={writeback.id} className={`rounded-xl border p-4 ${writeback.duplicate ? "border-amber-300 bg-amber-50" : "border-slate-200"}`}>
+                <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"><div><p className="font-medium">Bill {writeback.externalBillId}</p><p className="mt-1 break-all text-xs text-slate-500">Payment {writeback.paymentExecutionId}</p><p className="mt-1 text-xs text-slate-500">{writeback.attemptCount} attempt{writeback.attemptCount === 1 ? "" : "s"}{writeback.lastAttemptAt ? ` · last ${new Date(writeback.lastAttemptAt).toLocaleString()}` : ""}</p></div><div className="flex flex-wrap items-center gap-2"><Status value={writeback.status} />{canManage && writeback.status === "FAILED" ? <button type="button" disabled={pending || connector.status === "DISABLED"} onClick={() => void retry(connector, writeback)} className="btn-secondary">Retry</button> : null}</div></div>
+                {writeback.failureReason ? <p className="mt-3 text-sm text-red-700">{writeback.failureReason}</p> : null}
+                {writeback.providerReference ? <p className="mt-2 break-all text-xs text-slate-500">Provider reference: {writeback.providerReference}</p> : null}
+                {writeback.duplicate ? <div className="mt-3 rounded-xl border border-amber-300 bg-white p-3"><p className="text-sm font-medium text-amber-900">This bill has more than one completed writeback.</p><div className="mt-2 flex flex-col gap-2 sm:flex-row"><input value={resolutionNotes[writeback.id] ?? ""} onChange={(event) => setResolutionNotes((current) => ({ ...current, [writeback.id]: event.target.value }))} placeholder="Why is this duplicate acceptable?" className="min-h-10 flex-1 rounded-xl border border-slate-300 px-3 text-sm outline-none focus:ring-2 focus:ring-cyan-500" /><button type="button" disabled={!canManage || pending || (resolutionNotes[writeback.id] ?? "").trim().length < 3} onClick={() => void resolveDuplicate(connector, writeback)} className="btn-secondary">Resolve duplicate</button></div></div> : null}
+                {writeback.duplicateResolvedAt ? <p className="mt-3 text-sm text-emerald-800">Duplicate reviewed {new Date(writeback.duplicateResolvedAt).toLocaleString()}{writeback.duplicateResolutionNote ? `: ${writeback.duplicateResolutionNote}` : ""}</p> : null}
+                {writeback.attempts.length > 0 ? <details className="mt-3"><summary className="cursor-pointer text-sm text-slate-600">{writeback.attempts.length} recorded attempt{writeback.attempts.length === 1 ? "" : "s"}</summary><ul className="mt-2 space-y-2">{writeback.attempts.map((attempt) => <li key={`${writeback.id}-${attempt.attemptNumber}`} className="rounded-lg bg-slate-50 p-2 text-xs text-slate-600"><span className="font-medium">#{attempt.attemptNumber} {attempt.status.toLowerCase()}</span> · {new Date(attempt.startedAt).toLocaleString()}{attempt.providerReference ? ` · ${attempt.providerReference}` : ""}{attempt.failureReason ? ` · ${attempt.failureReason}` : ""}<span className="mt-1 block break-all text-slate-500">Idempotency key: {attempt.idempotencyKey}</span></li>)}</ul></details> : null}
+              </div>)}
+            </div> : null}
           </article>;
         })}
       </div>
@@ -165,5 +228,5 @@ function Input({ label, value, onChange, type = "text", placeholder, autoComplet
   return <label className="text-sm font-medium text-slate-700">{label}<input required type={type} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} autoComplete={autoComplete} className="mt-2 min-h-11 w-full rounded-2xl border border-slate-300 bg-white px-4 outline-none focus:ring-2 focus:ring-cyan-500" /></label>;
 }
 function Select({ label, value, onChange, options }: { label: string; value: string; onChange: (value: string) => void; options: Array<{ value: string; label: string }> }) { return <label className="text-sm font-medium text-slate-700">{label}<select value={value} onChange={(event) => onChange(event.target.value)} className="mt-2 min-h-11 w-full rounded-2xl border border-slate-300 bg-white px-4">{options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>; }
-function Status({ value }: { value: string }) { const tone = value === "ACTIVE" ? "bg-emerald-100 text-emerald-800" : value === "FAILED" ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"; return <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone}`}>{value.replaceAll("_", " ").toLowerCase()}</span>; }
+function Status({ value }: { value: string }) { const tone = value === "ACTIVE" || value === "COMPLETED" ? "bg-emerald-100 text-emerald-800" : value === "FAILED" ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"; return <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone}`}>{value.replaceAll("_", " ").toLowerCase()}</span>; }
 function summarize(records: AccountingRecordResponse[]) { const counts = new Map<string, number>(); for (const record of records) counts.set(record.recordType, (counts.get(record.recordType) ?? 0) + 1); return [...counts].map(([type, count]) => `${count} ${type.replaceAll("_", " ").toLowerCase()}`).join(" · ") || "No imported records"; }
